@@ -1,0 +1,36 @@
+<aside class="sidebar">
+  <div class="sidebar-logo">
+    <h1>📇 名片发送系统</h1>
+    <small>管理员: <%= admin %></small>
+  </div>
+  <nav class="sidebar-nav">
+    <a href="/admin/dashboard" class="<%= active==='dashboard' ? 'active' : '' %>">
+      <span class="ico">📊</span> 控制台
+    </a>
+    <a href="/admin/accounts" class="<%= active==='accounts' ? 'active' : '' %>">
+      <span class="ico">📱</span> 账号管理
+    </a>
+    <a href="/admin/bots" class="<%= active==='bots' ? 'active' : '' %>">
+      <span class="ico">🤖</span> 机器人管理
+    </a>
+    <a href="/admin/groups" class="<%= active==='groups' ? 'active' : '' %>">
+      <span class="ico">👥</span> 群组管理
+    </a>
+    <a href="/admin/tasks" class="<%= active==='tasks' ? 'active' : '' %>">
+      <span class="ico">📋</span> 任务记录
+    </a>
+    <a href="/admin/users" class="<%= active==='users' ? 'active' : '' %>">
+      <span class="ico">👥</span> 使用者管理
+    </a>
+    <a href="/admin/permissions" class="<%= active==='permissions' ? 'active' : '' %>">
+      <span class="ico">🔐</span> 使用权限
+    </a>
+  </nav>
+  <div class="sidebar-footer">
+    <form action="/admin/logout" method="POST">
+      <button type="submit" class="btn-logout">
+        <span>🚪</span> 退出登录
+      </button>
+    </form>
+  </div>
+</aside>

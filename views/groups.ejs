@@ -1,0 +1,521 @@
+<%- include('partials/head', { title: '群组管理' }) %>
+<body>
+<div class="app">
+  <%- include('partials/sidebar', { active: 'groups', admin }) %>
+  <div class="main">
+    <div class="topbar">
+      <h2>群组管理</h2>
+      <div class="actions">
+        <button class="btn btn-primary btn-sm" onclick="openModal('grpModal')">＋ 添加群组</button>
+      </div>
+    </div>
+    <div class="page-body">
+
+      <div class="card" style="background:#eff6ff;border-color:#bfdbfe;margin-bottom:20px">
+        <div class="card-body" style="padding:14px 18px;color:#1e40af;font-size:13px;line-height:1.8">
+          <strong>账号池机制：</strong>
+          每个群组可绑定专属账号池。任务执行时自动隔离，避免不同群同时跑任务时账号被争抢。
+          先在「账号管理」准备好账号 → 这里编辑群组 → 勾选要绑定的账号 → 填邀请链接 → 一键池加入。
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-body" style="padding:0">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>群组 ID</th>
+                  <th>群组名称</th>
+                  <th>发送模式</th>
+                  <th>账号池</th>
+                  <th>状态</th>
+                  <th>备注</th>
+                  <th style="min-width:240px">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <% if (groups.length === 0) { %>
+                  <tr class="empty-row"><td colspan="8">暂无授权群组，点击右上角添加</td></tr>
+                <% } %>
+                <% groups.forEach(function(g) { %>
+                  <tr id="grp-<%= g.id %>">
+                    <td><%= g.id %></td>
+                    <td class="mono"><%= g.group_id %></td>
+                    <td><strong><%= g.group_name || '-' %></strong></td>
+                    <td>
+                      <% if (g.send_mode === 'mixed') { %>
+                        <span class="badge badge-warning">📱🤖 混合</span>
+                      <% } else if (g.send_mode === 'protocol') { %>
+                        <span class="badge badge-info">📱 协议号</span>
+                      <% } else { %>
+                        <span class="badge badge-on">🤖 机器人</span>
+                      <% } %>
+                    </td>
+                    <td>
+                      <% if (g._pool && g._pool.length > 0) { %>
+                        <span class="badge badge-info"><%= g._pool.length %> 个账号</span>
+                      <% } else { %>
+                        <span class="badge badge-off">未绑定（用全部）</span>
+                      <% } %>
+                    </td>
+                    <td>
+                      <span class="badge <%= g.enabled ? 'badge-on' : 'badge-off' %>">
+                        <%= g.enabled ? '启用' : '禁用' %>
+                      </span>
+                    </td>
+                    <td class="text-small text-muted"><%= g.note || '-' %></td>
+                    <td>
+                      <div class="actions">
+                        <button class="btn btn-warning btn-xs"
+                          onclick='openEditGrp(<%- JSON.stringify(g) %>)'>编辑</button>
+                        <% if (g._pool && g._pool.length > 0 && g.invite_link) { %>
+                          <button class="btn btn-primary btn-xs"
+                            onclick="poolJoin(<%= g.id %>, <%= g._pool.length %>)">池加入</button>
+                          <button class="btn btn-secondary btn-xs"
+                            onclick="poolLeave(<%= g.id %>, <%= g._pool.length %>)">池退出</button>
+                        <% } %>
+                        <% if (g._pool && g._pool.length > 0) { %>
+                          <button class="btn btn-info btn-xs"
+                            onclick="checkMembers(<%= g.id %>, '<%= (g.group_name || g.group_id).replace(/'/g, '') %>')">查成员</button>
+                        <% } %>
+                        <button class="btn btn-danger btn-xs"
+                          onclick="deleteGrp(<%= g.id %>)">删除</button>
+                      </div>
+                    </td>
+                  </tr>
+                <% }) %>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 添加群组 Modal -->
+<div class="modal-mask" id="grpModal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3>添加授权群组</h3>
+      <button class="modal-close" onclick="closeModal('grpModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label class="form-label">群组 ID <span style="color:#ef4444">*</span></label>
+        <input type="text" id="grp-id" class="form-control" placeholder="-1001234567890">
+        <p style="font-size:12px;color:#94a3b8;margin-top:5px">
+          群组 ID 通常是负数，可将 @GetIDsBot 拉入群获取
+        </p>
+      </div>
+      <div class="form-group">
+        <label class="form-label">群组名称</label>
+        <input type="text" id="grp-name" class="form-control" placeholder="便于识别的中文名">
+      </div>
+      <div class="form-group">
+        <label class="form-label">邀请链接 / @username</label>
+        <input type="text" id="grp-invite" class="form-control" placeholder="https://t.me/+xxxx 或 @public_group">
+      </div>
+      <div class="form-group">
+        <label class="form-label">备注</label>
+        <input type="text" id="grp-note" class="form-control" placeholder="可选">
+      </div>
+      <div class="form-group">
+        <label class="form-label">状态</label>
+        <select id="grp-enabled" class="form-control">
+          <option value="1">启用</option>
+          <option value="0">禁用</option>
+        </select>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('grpModal')">取消</button>
+      <button class="btn btn-primary" id="grp-submit" onclick="submitGrp()">添加</button>
+    </div>
+  </div>
+</div>
+
+<!-- 编辑群组 Modal -->
+<div class="modal-mask" id="editGrpModal">
+  <div class="modal-box" style="max-width:600px">
+    <div class="modal-head">
+      <h3>编辑群组</h3>
+      <button class="modal-close" onclick="closeModal('editGrpModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="egrp-id">
+      <div class="form-group">
+        <label class="form-label">群组名称</label>
+        <input type="text" id="egrp-name" class="form-control">
+      </div>
+      <div class="form-group">
+        <label class="form-label">邀请链接 / @username</label>
+        <input type="text" id="egrp-invite" class="form-control" placeholder="https://t.me/+xxxx">
+      </div>
+      <div class="form-group">
+        <label class="form-label">备注</label>
+        <input type="text" id="egrp-note" class="form-control">
+      </div>
+      <div class="form-group">
+        <label class="form-label">状态</label>
+        <select id="egrp-enabled" class="form-control">
+          <option value="1">启用</option>
+          <option value="0">禁用</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">每次接单数量 <span class="text-muted text-small">（默认 500，超出部分自动截断）</span></label>
+        <input type="number" id="egrp-max-numbers" class="form-control" min="1" max="5000" placeholder="500">
+      </div>
+      <div class="form-group">
+        <label class="form-label">每个 Bot / 协议号发几张后换下一个 <span class="text-muted text-small">（输入 1 = 每张都换）</span></label>
+        <input type="number" id="egrp-cards-per-rotation" class="form-control" min="1" max="100" placeholder="1">
+      </div>
+      <div class="form-group">
+        <label class="form-label">单个号码最多尝试几个协议号 <span class="text-muted text-small">（默认 10，达到后直接处理下一个号码）</span></label>
+        <input type="number" id="egrp-max-send-attempts" class="form-control" min="1" max="200" placeholder="10">
+      </div>
+      <div class="form-group">
+        <label class="form-label">任务开始前至少需要几个发卡协议号在线 <span class="text-muted text-small">（默认 10，不足则提示稍后再发）</span></label>
+        <input type="number" id="egrp-min-protocol-ready" class="form-control" min="1" max="200" placeholder="10">
+      </div>
+      <div class="form-group">
+        <label class="form-label">发送模式</label>
+        <select id="egrp-send-mode" class="form-control" onchange="toggleBotSelect()">
+          <option value="bot">🤖 机器人（只用 Bot 发卡）</option>
+          <option value="protocol">📱 协议号（只用协议号发卡）</option>
+          <option value="mixed">📱🤖 混合（协议号 + Bot 收尾）</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">老大 Bot（不勾选 = 用全部 master bot）</label>
+        <div style="font-size:12px;color:#94a3b8;margin-bottom:6px">
+          <a href="#" onclick="toggleAllMasterBotPool(true);return false">全选</a> /
+          <a href="#" onclick="toggleAllMasterBotPool(false);return false">全不选</a>
+        </div>
+        <div id="egrp-master-bot-pool" style="border:1px solid #e2e8f0;border-radius:6px;padding:10px;max-height:150px;overflow-y:auto;background:#fafbfc">
+          <% bots.filter(b => b.role === 'master').forEach(function(b) { %>
+            <label style="display:flex;align-items:center;gap:8px;padding:5px 4px;cursor:pointer;font-size:13px">
+              <input type="checkbox" class="pool-master-bot" value="<%= b.id %>">
+              <strong>#<%= b.id %> <%= b.bot_name %></strong>
+              <span class="badge <%= b.status ? 'badge-on' : 'badge-off' %>"><%= b.status ? '启用' : '禁用' %></span>
+              <span class="text-muted text-small" style="margin-left:auto"><%= b.bot_username ? '@' + b.bot_username : 'master' %></span>
+            </label>
+          <% }) %>
+          <% if (bots.filter(b => b.role === 'master').length === 0) { %>
+            <div class="text-muted text-small">暂无 master bot</div>
+          <% } %>
+        </div>
+      </div>
+      <div class="form-group" id="egrp-bot-wrap">
+        <label class="form-label">发卡 Bot（可复选）</label>
+        <div style="font-size:12px;color:#64748b;margin-bottom:6px">
+          机器人模式会直接用这里的 Bot 发卡；混合模式下，协议号无法解析/发送的号码会改由这里的 Bot 补发。不勾选 = 用全部启用的 worker Bot。
+        </div>
+        <div style="font-size:12px;color:#94a3b8;margin-bottom:6px">
+          <a href="#" onclick="toggleAllBotPool(true);return false">全选</a> /
+          <a href="#" onclick="toggleAllBotPool(false);return false">全不选</a>
+        </div>
+        <div id="egrp-bot-pool" style="border:1px solid #e2e8f0;border-radius:6px;padding:10px;max-height:180px;overflow-y:auto;background:#fafbfc">
+          <% var workerBots = bots.filter(b => b.role !== 'master'); %>
+          <% workerBots.forEach(function(b) { %>
+            <label style="display:flex;align-items:center;gap:8px;padding:5px 4px;cursor:pointer;font-size:13px">
+              <input type="checkbox" class="pool-bot" value="<%= b.id %>">
+              <strong>#<%= b.id %> <%= b.bot_name %></strong>
+              <span class="badge <%= b.status ? 'badge-on' : 'badge-off' %>"><%= b.status ? '启用' : '禁用' %></span>
+              <span class="text-muted text-small" style="margin-left:auto"><%= b.bot_username ? '@' + b.bot_username : 'worker' %></span>
+            </label>
+          <% }) %>
+          <% if (workerBots.length === 0) { %>
+            <div class="text-muted text-small">暂无 worker 发卡 Bot</div>
+          <% } %>
+        </div>
+      </div>
+      <div class="form-group">
+        <label class="form-label">账号池（不勾选 = 用全部账号）</label>
+        <div style="font-size:12px;color:#94a3b8;margin-bottom:6px">
+          <a href="#" onclick="toggleAllPool(true);return false">全选</a> /
+          <a href="#" onclick="toggleAllPool(false);return false">全不选</a>
+        </div>
+        <div id="egrp-pool" style="border:1px solid #e2e8f0;border-radius:6px;padding:10px;max-height:280px;overflow-y:auto;background:#fafbfc">
+          <% accounts.forEach(function(a) {
+               var roleLabel = a.role === 'resolver' ? '解析号' : a.role === 'sender' ? '发卡号' : '通用';
+               var hsLabel = ({active:'正常',unknown:'未检测',restricted:'限制',banned:'封号'})[a.health_status||'unknown'] || a.health_status;
+          %>
+            <label style="display:flex;align-items:center;gap:8px;padding:5px 4px;cursor:pointer;font-size:13px">
+              <input type="checkbox" class="pool-acc" value="<%= a.id %>">
+              <span class="mono"><%= a.phone_number %></span>
+              <span class="text-muted text-small">DC<%= a.dc_id || '?' %></span>
+              <span class="badge badge-info"><%= roleLabel %></span>
+              <span class="text-small text-muted" style="margin-left:auto"><%= hsLabel %></span>
+            </label>
+          <% }) %>
+          <% if (accounts.length === 0) { %>
+            <div class="text-muted text-small">暂无可用账号</div>
+          <% } %>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('editGrpModal')">取消</button>
+      <button class="btn btn-primary" id="egrp-submit" onclick="submitEditGrp()">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- 查成员结果 Modal -->
+<div class="modal-mask" id="checkMembersModal">
+  <div class="modal-box" style="max-width:560px">
+    <div class="modal-head">
+      <h3 id="cm-title">成员检测</h3>
+      <button class="modal-close" onclick="closeModal('checkMembersModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <p id="cm-summary" style="color:#64748b;font-size:13px;margin-bottom:14px"></p>
+      <div style="margin-bottom:12px">
+        <strong style="color:#ef4444">未加入：</strong>
+        <div id="cm-not-joined" style="margin-top:6px;max-height:240px;overflow-y:auto;border:1px solid #fecaca;border-radius:6px;padding:8px 12px;background:#fff5f5"></div>
+      </div>
+      <div>
+        <strong style="color:#22c55e">已加入：</strong>
+        <div id="cm-joined" style="margin-top:6px;max-height:200px;overflow-y:auto;border:1px solid #d1fae5;border-radius:6px;padding:8px 12px;background:#f0fdf4"></div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('checkMembersModal')">关闭</button>
+    </div>
+  </div>
+</div>
+
+<%- include('partials/toast') %>
+<script>
+function openModal(id) { document.getElementById(id).classList.add('show'); }
+function closeModal(id) { document.getElementById(id).classList.remove('show'); }
+
+async function submitGrp() {
+  var btn = document.getElementById('grp-submit');
+  btn.disabled = true; btn.textContent = '添加中...';
+  try {
+    await apiFetch('/admin/groups', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        group_id:    document.getElementById('grp-id').value,
+        group_name:  document.getElementById('grp-name').value,
+        invite_link: document.getElementById('grp-invite').value,
+        note:        document.getElementById('grp-note').value,
+        enabled:     document.getElementById('grp-enabled').value,
+      })
+    });
+    showToast('添加成功', 'ok');
+    setTimeout(() => location.reload(), 800);
+  } catch(e) {
+    showToast(e.message, 'err');
+    btn.disabled = false; btn.textContent = '添加';
+  }
+}
+
+function toggleBotSelect() {
+  document.getElementById('egrp-bot-wrap').style.display = '';
+}
+
+function toggleAllBotPool(check) {
+  document.querySelectorAll('.pool-bot').forEach(function(c) { c.checked = check; });
+}
+
+function toggleAllMasterBotPool(check) {
+  document.querySelectorAll('.pool-master-bot').forEach(function(c) { c.checked = check; });
+}
+
+function openEditGrp(g) {
+  document.getElementById('egrp-id').value = g.id;
+  document.getElementById('egrp-name').value = g.group_name || '';
+  document.getElementById('egrp-invite').value = g.invite_link || '';
+  document.getElementById('egrp-note').value = g.note || '';
+  document.getElementById('egrp-enabled').value = String(g.enabled);
+  document.getElementById('egrp-max-numbers').value = g.max_numbers_per_request || 500;
+  document.getElementById('egrp-cards-per-rotation').value = g.cards_per_rotation || 1;
+  document.getElementById('egrp-max-send-attempts').value = g.max_send_attempts_per_phone || 10;
+  document.getElementById('egrp-min-protocol-ready').value = g.min_protocol_accounts_ready || 10;
+  document.getElementById('egrp-send-mode').value = g.send_mode === 'mixed' ? 'mixed' : g.send_mode === 'protocol' ? 'protocol' : 'bot';
+  toggleBotSelect();
+  var masterBotPool = g._masterBotPool || [];
+  document.querySelectorAll('.pool-master-bot').forEach(function(c) {
+    c.checked = masterBotPool.indexOf(parseInt(c.value)) !== -1;
+  });
+  var botPool = g._botPool || [];
+  document.querySelectorAll('.pool-bot').forEach(function(c) {
+    c.checked = botPool.indexOf(parseInt(c.value)) !== -1;
+  });
+  var pool = g._pool || [];
+  document.querySelectorAll('.pool-acc').forEach(function(c) {
+    c.checked = pool.indexOf(parseInt(c.value)) !== -1;
+  });
+  openModal('editGrpModal');
+}
+
+function toggleAllPool(check) {
+  document.querySelectorAll('.pool-acc').forEach(function(c) { c.checked = check; });
+}
+
+async function submitEditGrp() {
+  var id = document.getElementById('egrp-id').value;
+  var btn = document.getElementById('egrp-submit');
+  btn.disabled = true; btn.textContent = '保存中...';
+  var pool = Array.from(document.querySelectorAll('.pool-acc:checked')).map(c => parseInt(c.value));
+  try {
+    await apiFetch('/admin/groups/' + id, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        group_name:              document.getElementById('egrp-name').value,
+        enabled:                 document.getElementById('egrp-enabled').value,
+        invite_link:             document.getElementById('egrp-invite').value,
+        note:                    document.getElementById('egrp-note').value,
+        account_pool:            pool,
+        bot_pool:                Array.from(document.querySelectorAll('.pool-bot:checked')).map(c => parseInt(c.value)),
+        master_bot_pool:         Array.from(document.querySelectorAll('.pool-master-bot:checked')).map(c => parseInt(c.value)),
+        max_numbers_per_request: parseInt(document.getElementById('egrp-max-numbers').value) || 500,
+        cards_per_rotation:      parseInt(document.getElementById('egrp-cards-per-rotation').value) || 1,
+        max_send_attempts_per_phone: parseInt(document.getElementById('egrp-max-send-attempts').value) || 10,
+        min_protocol_accounts_ready: parseInt(document.getElementById('egrp-min-protocol-ready').value) || 10,
+        send_mode:               document.getElementById('egrp-send-mode').value,
+      })
+    });
+    showToast('保存成功', 'ok');
+    setTimeout(() => location.reload(), 800);
+  } catch(e) {
+    showToast(e.message, 'err');
+    btn.disabled = false; btn.textContent = '保存';
+  }
+}
+
+function ensureJoinPanel() {
+  var panel = document.getElementById('join-panel');
+  if (!panel) {
+    panel = document.createElement('div');
+    panel.id = 'join-panel';
+    panel.style.cssText = 'position:fixed;right:20px;bottom:20px;width:360px;max-height:60vh;background:#1e293b;color:#e2e8f0;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,.3);z-index:9999;display:flex;flex-direction:column;font-size:13px;overflow:hidden';
+    panel.innerHTML = '<div style="padding:10px 14px;background:#0f172a;font-weight:600;display:flex;justify-content:space-between;align-items:center"><span>池加入进度</span><span id="join-progress" style="font-weight:400;color:#94a3b8">0 / 0</span></div><div style="height:3px;background:#0f172a"><div id="join-bar-fill" style="height:100%;background:#3b82f6;width:0%;transition:width 0.3s"></div></div><div id="join-list" style="overflow-y:auto;padding:6px 0"></div>';
+    document.body.appendChild(panel);
+  } else {
+    document.getElementById('join-list').innerHTML = '';
+    document.getElementById('join-progress').textContent = '0 / 0';
+    document.getElementById('join-bar-fill').style.width = '0%';
+  }
+  return panel;
+}
+
+function appendJoinLog(r) {
+  var list = document.getElementById('join-list');
+  if (!list) return;
+  var color = r.status === 'joined' ? '#22c55e' : r.status === 'already_joined' ? '#94a3b8' : '#ef4444';
+  var icon = r.status === 'joined' ? '✓' : r.status === 'already_joined' ? '·' : '✗';
+  var label = r.status === 'joined' ? '已加入' : r.status === 'already_joined' ? '已在群' : '失败';
+  var item = document.createElement('div');
+  item.style.cssText = 'padding:6px 14px;border-bottom:1px solid #334155;display:flex;align-items:flex-start;gap:8px';
+  item.innerHTML = '<span style="color:' + color + ';font-weight:bold;width:14px;flex-shrink:0">' + icon + '</span>' +
+                   '<div style="flex:1;min-width:0">' +
+                   '<div style="display:flex;justify-content:space-between;gap:8px"><span class="mono" style="color:#e2e8f0">' + (r.phone || ('#' + r.id)) + '</span>' +
+                   '<span style="color:' + color + ';font-size:12px">' + label + '</span></div>' +
+                   (r.reason && r.status === 'failed' ? '<div style="color:#94a3b8;font-size:11px;margin-top:2px;word-break:break-all">' + String(r.reason).slice(0, 100) + '</div>' : '') +
+                   '</div>';
+  list.appendChild(item);
+  list.scrollTop = list.scrollHeight;
+}
+
+async function pollJoinJob(jobId, btn) {
+  ensureJoinPanel();
+  var renderedCount = 0;
+  while (true) {
+    await new Promise(r => setTimeout(r, 1200));
+    let st;
+    try {
+      st = await apiFetch('/admin/groups/pool-job/status?jobId=' + encodeURIComponent(jobId));
+    } catch (e) { console.warn('[poll]', e.message); continue; }
+    if (btn) btn.textContent = '加入中 ' + st.done + ' / ' + st.total + '（' + st.progress + '%）';
+    var prog = document.getElementById('join-progress');
+    if (prog) prog.textContent = st.done + ' / ' + st.total;
+    var bar = document.getElementById('join-bar-fill');
+    if (bar) bar.style.width = st.progress + '%';
+    if (st.results && st.results.length > renderedCount) {
+      for (var i = renderedCount; i < st.results.length; i++) appendJoinLog(st.results[i]);
+      renderedCount = st.results.length;
+    }
+    if (st.finished) return st;
+  }
+}
+
+async function poolJoin(id, count) {
+  if (!confirm('让账号池中的 ' + count + ' 个账号加入此群组（并发 3 个）？')) return;
+  var btn = event.target;
+  var origText = btn.textContent;
+  btn.disabled = true; btn.textContent = '启动中...';
+  try {
+    var startResp = await apiFetch('/admin/groups/' + id + '/pool-join', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ concurrency: 3 }),
+    });
+    if (!startResp.jobId) throw new Error('未获取到任务 ID');
+    showToast('已开始加入 ' + startResp.total + ' 个账号', 'ok');
+    var st = await pollJoinJob(startResp.jobId, btn);
+    var s = st.summary || {};
+    var msg = '完成：新加入 ' + (s.joined || 0) + '，已在群 ' + (s.already || 0) + '，失败 ' + (s.failed || 0);
+    showToast(msg, s.failed ? 'err' : 'ok');
+  } catch(e) { showToast(e.message, 'err'); }
+  finally { btn.disabled = false; btn.textContent = origText; }
+}
+
+async function poolLeave(id, count) {
+  if (!confirm('让账号池中的 ' + count + ' 个账号退出此群组？')) return;
+  try {
+    var result = await apiFetch('/admin/groups/' + id + '/pool-leave', { method: 'POST' });
+    showToast('退出完成：成功 ' + (result.success || 0) + '，失败 ' + (result.failed || 0), result.failed ? 'err' : 'ok');
+  } catch(e) { showToast(e.message, 'err'); }
+}
+
+async function deleteGrp(id) {
+  if (!confirm('确认删除该群组？账号本身不会受影响。')) return;
+  try {
+    await apiFetch('/admin/groups/' + id, { method: 'DELETE' });
+    showToast('已删除', 'ok');
+    var row = document.getElementById('grp-' + id);
+    if (row) row.remove();
+  } catch(e) { showToast(e.message, 'err'); }
+}
+
+async function checkMembers(id, name) {
+  var btn = event.target;
+  btn.disabled = true; btn.textContent = '检测中...';
+  try {
+    var r = await apiFetch('/admin/groups/' + id + '/check-members', { method: 'POST' });
+    document.getElementById('cm-title').textContent = '成员检测 — ' + name;
+    document.getElementById('cm-summary').textContent =
+      '群组共 ' + r.memberCount + ' 个有手机号成员 / 池内 ' + r.total + ' 个账号';
+    var joined = r.joined || [], notJoined = r.notJoined || [];
+    document.getElementById('cm-not-joined').innerHTML = notJoined.length === 0
+      ? '<div style="color:#22c55e;padding:8px 0">全部已加入 ✓</div>'
+      : notJoined.map(function(a) {
+          return '<div style="padding:3px 0;font-size:13px">✗ <span class="mono">' + (a.phone || '') + '</span>  ' + (a.name || '') + (a.reason ? ' <span class="text-muted text-small">(' + a.reason + ')</span>' : '') + '</div>';
+        }).join('');
+    document.getElementById('cm-joined').innerHTML = joined.length === 0
+      ? '<div style="color:#94a3b8;padding:8px 0">无</div>'
+      : joined.map(function(a) {
+          return '<div style="padding:3px 0;font-size:13px;color:#64748b">✓ <span class="mono">' + (a.phone || '') + '</span>  ' + (a.name || '') + '</div>';
+        }).join('');
+    openModal('checkMembersModal');
+  } catch(e) { showToast(e.message, 'err'); }
+  finally { btn.disabled = false; btn.textContent = '查成员'; }
+}
+
+document.querySelectorAll('.modal-mask').forEach(function(m) {
+  m.addEventListener('click', function(e) {
+    if (e.target === m) m.classList.remove('show');
+  });
+});
+</script>
+</body>
+</html>

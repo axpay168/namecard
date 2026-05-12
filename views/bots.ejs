@@ -1,0 +1,365 @@
+<%- include('partials/head', { title: '机器人管理' }) %>
+<body>
+<div class="app">
+  <%- include('partials/sidebar', { active: 'bots', admin }) %>
+  <div class="main">
+    <div class="topbar">
+      <h2>机器人管理</h2>
+      <button class="btn btn-secondary btn-sm" id="check-all-btn" onclick="checkAllBots()">🔍 检测全部</button>
+      <button class="btn btn-primary btn-sm" onclick="openAddModal()">＋ 新增 Bot</button>
+    </div>
+    <div class="page-body">
+      <div class="card" style="background:#eff6ff;border-color:#bfdbfe;margin-bottom:20px">
+        <div class="card-body" style="padding:14px 18px;color:#1e40af;font-size:13px;line-height:1.8">
+          <strong>机器人用途：</strong>在群组管理中将群组的「发送模式」设为「机器人」后，Bot 将直接发送联系人名片，无需协议号，不易触发限制。
+          每个群组可指定使用哪个 Bot，也可不指定（自动使用第一个启用的 Bot）。
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-body" style="padding:0">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Bot 名称</th>
+                  <th>用户名</th>
+                  <th>角色</th>
+                  <th>Token（摘要）</th>
+                  <th>状态</th>
+                  <th>最大号码数</th>
+                  <th>发送间隔(ms)</th>
+                  <th>绑定群组</th>
+                  <th>创建时间</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="bot-tbody">
+                <% if (bots.length === 0) { %>
+                  <tr class="empty-row"><td colspan="10">暂无 Bot，点击右上角新增</td></tr>
+                <% } %>
+                <% bots.forEach(function(b) { %>
+                  <tr id="row-<%= b.id %>">
+                    <td><%= b.id %></td>
+                    <td><strong><%= b.bot_name %></strong></td>
+                    <td class="text-small">
+                      <% if (b.bot_username) { %>
+                        <a href="https://t.me/<%= b.bot_username %>" target="_blank" style="color:#3b82f6">@<%= b.bot_username %></a>
+                      <% } else { %>
+                        <button class="btn btn-secondary btn-xs" onclick="refreshUsername(<%= b.id %>, this)">获取</button>
+                      <% } %>
+                    </td>
+                    <td>
+                      <% if (b.role === 'master') { %>
+                        <span class="badge badge-warning">👑 老大</span>
+                      <% } else { %>
+                        <span class="badge badge-info">📤 发卡</span>
+                      <% } %>
+                    </td>
+                    <td class="mono"><%= b.bot_token.substring(0, 10) %>...<%= b.bot_token.slice(-6) %></td>
+                    <td>
+                      <% if (b.flood_until && new Date(b.flood_until + 'Z') > new Date()) {
+                           var remainMs = new Date(b.flood_until + 'Z') - new Date();
+                           var remainMin = Math.ceil(remainMs / 60000);
+                           var remainHr = remainMin >= 60 ? Math.floor(remainMin/60) + '小时' + (remainMin%60 ? (remainMin%60)+'分' : '') : remainMin + '分钟';
+                      %>
+                        <span class="badge badge-off" title="限流解封时间: <%= b.flood_until %>">⚠️ 限流中（剩余 <%= remainHr %>）</span>
+                      <% } else { %>
+                        <span class="badge <%= b.status ? 'badge-on' : 'badge-off' %>">
+                          <%= b.status ? '启用' : '禁用' %>
+                        </span>
+                      <% } %>
+                    </td>
+                    <td><%= b.max_numbers_per_request %></td>
+                    <td><%= b.send_delay_ms %></td>
+                    <td class="text-small">
+                      <% if (b.groups && b.groups.length > 0) { %>
+                        <% b.groups.forEach(function(g) { %><span class="badge badge-info" style="margin:1px 2px"><%= g %></span><% }) %>
+                      <% } else { %>
+                        <span class="text-muted">未绑定</span>
+                      <% } %>
+                    </td>
+                    <td class="text-muted text-small"><%= b.created_at %></td>
+                    <td>
+                      <div class="actions">
+                        <button class="btn btn-secondary btn-xs" id="chk-<%= b.id %>"
+                          onclick="checkBot(<%= b.id %>, this)">检测</button>
+                        <button class="btn btn-warning btn-xs"
+                          onclick="openEditModal(<%= JSON.stringify(b) %>)">编辑</button>
+                        <button class="btn btn-danger btn-xs"
+                          onclick="deleteBot(<%= b.id %>, '<%= b.bot_name %>')">删除</button>
+                      </div>
+                    </td>
+                  </tr>
+                <% }) %>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 新增 Modal -->
+<div class="modal-mask" id="addModal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3>新增 Bot</h3>
+      <button class="modal-close" onclick="closeModal('addModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label class="form-label">Bot Token <span style="color:#ef4444">*</span></label>
+        <div style="display:flex;gap:8px">
+          <input type="text" id="add-token" class="form-control" placeholder="123456789:ABCdefGHI..." style="flex:1"
+            oninput="clearAutoName()" onblur="autoFetchName()">
+          <button class="btn btn-secondary btn-sm" type="button" onclick="autoFetchName(true)">获取名称</button>
+        </div>
+      </div>
+      <div class="form-group">
+        <label class="form-label">Bot 名称 <span style="color:#ef4444">*</span></label>
+        <input type="text" id="add-name" class="form-control" placeholder="填入 Token 后自动获取">
+      </div>
+      <div class="form-group">
+        <label class="form-label">状态</label>
+        <select id="add-status" class="form-control">
+          <option value="1">启用</option>
+          <option value="0">禁用</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">每次最多号码数量</label>
+        <input type="number" id="add-max" class="form-control" value="50" min="1" max="500">
+      </div>
+      <div class="form-group">
+        <label class="form-label">每条发送间隔（毫秒）</label>
+        <input type="number" id="add-delay" class="form-control" value="1000" min="0">
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('addModal')">取消</button>
+      <button class="btn btn-primary" id="add-submit" onclick="submitAdd()">创建</button>
+    </div>
+  </div>
+</div>
+
+<!-- 编辑 Modal -->
+<div class="modal-mask" id="editModal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3>编辑 Bot</h3>
+      <button class="modal-close" onclick="closeModal('editModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="edit-id">
+      <div class="form-group">
+        <label class="form-label">Bot 名称 <span style="color:#ef4444">*</span></label>
+        <input type="text" id="edit-name" class="form-control">
+      </div>
+      <div class="form-group">
+        <label class="form-label">角色</label>
+        <select id="edit-role" class="form-control">
+          <option value="worker">📤 发卡（Worker）— 只负责发名片</option>
+          <option value="master">👑 老大（Master）— 只负责接收指令，不发名片</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">状态</label>
+        <select id="edit-status" class="form-control">
+          <option value="1">启用</option>
+          <option value="0">禁用</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">每次最多号码数量</label>
+        <input type="number" id="edit-max" class="form-control" min="1" max="500">
+      </div>
+      <div class="form-group">
+        <label class="form-label">每条发送间隔（毫秒）</label>
+        <input type="number" id="edit-delay" class="form-control" min="0">
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('editModal')">取消</button>
+      <button class="btn btn-primary" id="edit-submit" onclick="submitEdit()">保存</button>
+    </div>
+  </div>
+</div>
+
+<%- include('partials/toast') %>
+<script>
+var _autoFetching = false;
+
+async function checkBot(id, btn) {
+  btn.disabled = true; btn.textContent = '检测中...';
+  var statusCell = btn.closest('tr').querySelector('td:nth-child(6)');
+  try {
+    var data = await apiFetch('/admin/bots/' + id + '/check', { method: 'POST' });
+    if (data.status === 'ok') {
+      statusCell.innerHTML = '<span class="badge badge-on">✅ 正常</span>';
+      btn.textContent = '检测';
+    } else if (data.status === 'flood') {
+      var min = Math.ceil((data.retryAfter || 0) / 60);
+      statusCell.innerHTML = '<span class="badge badge-off">⚠️ 限流中（' + min + '分钟）</span>';
+      btn.textContent = '检测';
+    } else {
+      statusCell.innerHTML = '<span class="badge badge-off" title="' + (data.message || '') + '">❌ Token 无效</span>';
+      btn.textContent = '检测';
+    }
+  } catch(e) {
+    showToast('检测失败：' + e.message, 'err');
+    btn.textContent = '检测';
+  }
+  btn.disabled = false;
+}
+
+async function checkAllBots() {
+  var btn = document.getElementById('check-all-btn');
+  btn.disabled = true; btn.textContent = '检测中...';
+  try {
+    var data = await apiFetch('/admin/bots/check-all', { method: 'POST' });
+    var ok = 0, flood = 0, invalid = 0;
+    (data.results || []).forEach(function(r) {
+      var row = document.getElementById('row-' + r.id);
+      if (!row) return;
+      var statusCell = row.querySelector('td:nth-child(6)');
+      if (r.status === 'ok') {
+        statusCell.innerHTML = '<span class="badge badge-on">✅ 正常</span>';
+        ok++;
+      } else if (r.status === 'flood') {
+        var min = Math.ceil((r.retryAfter || 0) / 60);
+        statusCell.innerHTML = '<span class="badge badge-off">⚠️ 限流中（' + min + '分钟）</span>';
+        flood++;
+      } else {
+        statusCell.innerHTML = '<span class="badge badge-off">❌ Token 无效</span>';
+        invalid++;
+      }
+    });
+    showToast('检测完成：正常 ' + ok + ' / 限流 ' + flood + ' / 无效 ' + invalid, flood || invalid ? 'err' : 'ok');
+  } catch(e) {
+    showToast('检测失败：' + e.message, 'err');
+  }
+  btn.disabled = false; btn.textContent = '🔍 检测全部';
+}
+
+
+async function refreshUsername(id, btn) {
+  btn.disabled = true; btn.textContent = '获取中...';
+  try {
+    var data = await apiFetch('/admin/bots/' + id + '/refresh-username', { method: 'POST' });
+    if (data.username) {
+      btn.parentNode.innerHTML = '<a href="https://t.me/' + data.username + '" target="_blank" style="color:#3b82f6">@' + data.username + '</a>';
+    } else {
+      btn.disabled = false; btn.textContent = '获取';
+      showToast('该 Bot 暂无用户名', 'err');
+    }
+  } catch(e) {
+    btn.disabled = false; btn.textContent = '获取';
+    showToast(e.message, 'err');
+  }
+}
+
+function clearAutoName() { }
+
+async function autoFetchName(force) {
+  var token = document.getElementById('add-token').value.trim();
+  if (!token || _autoFetching) return;
+  var nameEl = document.getElementById('add-name');
+  if (!force && nameEl.value) return; // 已有值时不覆盖
+  _autoFetching = true;
+  nameEl.placeholder = '获取中...';
+  try {
+    var data = await apiFetch('/admin/bots/fetch-info?token=' + encodeURIComponent(token));
+    nameEl.value = data.name || '';
+    nameEl.placeholder = '填入 Token 后自动获取';
+  } catch(e) {
+    nameEl.placeholder = '无法获取，请手动填写';
+  }
+  _autoFetching = false;
+}
+
+function openAddModal() {
+  document.getElementById('add-token').value = '';
+  document.getElementById('add-name').value = '';
+  document.getElementById('add-name').placeholder = '填入 Token 后自动获取';
+  document.getElementById('add-status').value = '1';
+  document.getElementById('add-max').value = '50';
+  document.getElementById('add-delay').value = '1000';
+  document.getElementById('addModal').classList.add('show');
+}
+
+function openEditModal(bot) {
+  document.getElementById('edit-id').value = bot.id;
+  document.getElementById('edit-name').value = bot.bot_name;
+  document.getElementById('edit-role').value = bot.role === 'master' ? 'master' : 'worker';
+  document.getElementById('edit-status').value = String(bot.status);
+  document.getElementById('edit-max').value = bot.max_numbers_per_request;
+  document.getElementById('edit-delay').value = bot.send_delay_ms;
+  document.getElementById('editModal').classList.add('show');
+}
+
+function closeModal(id) { document.getElementById(id).classList.remove('show'); }
+
+async function submitAdd() {
+  var btn = document.getElementById('add-submit');
+  btn.disabled = true; btn.textContent = '创建中...';
+  try {
+    await apiFetch('/admin/bots', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        bot_token: document.getElementById('add-token').value,
+        bot_name:  document.getElementById('add-name').value,
+        status:    document.getElementById('add-status').value,
+        max_numbers_per_request: document.getElementById('add-max').value,
+        send_delay_ms: document.getElementById('add-delay').value,
+      })
+    });
+    showToast('Bot 创建成功', 'ok');
+    setTimeout(() => location.reload(), 800);
+  } catch(e) {
+    showToast(e.message, 'err');
+    btn.disabled = false; btn.textContent = '创建';
+  }
+}
+
+async function submitEdit() {
+  var id = document.getElementById('edit-id').value;
+  var btn = document.getElementById('edit-submit');
+  btn.disabled = true; btn.textContent = '保存中...';
+  try {
+    await apiFetch('/admin/bots/' + id, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        bot_name:  document.getElementById('edit-name').value,
+        role:      document.getElementById('edit-role').value,
+        status:    document.getElementById('edit-status').value,
+        max_numbers_per_request: document.getElementById('edit-max').value,
+        send_delay_ms: document.getElementById('edit-delay').value,
+      })
+    });
+    showToast('保存成功', 'ok');
+    setTimeout(() => location.reload(), 800);
+  } catch(e) {
+    showToast(e.message, 'err');
+    btn.disabled = false; btn.textContent = '保存';
+  }
+}
+
+async function deleteBot(id, name) {
+  if (!confirm('确认删除 Bot「' + name + '」？')) return;
+  try {
+    await apiFetch('/admin/bots/' + id, { method: 'DELETE' });
+    showToast('删除成功', 'ok');
+    setTimeout(() => location.reload(), 800);
+  } catch(e) { showToast(e.message, 'err'); }
+}
+
+document.querySelectorAll('.modal-mask').forEach(function(m) {
+  m.addEventListener('click', function(e) { if (e.target === m) m.classList.remove('show'); });
+});
+</script>
+</body>
+</html>

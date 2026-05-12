@@ -1,0 +1,1347 @@
+<%- include('partials/head', { title: '账号管理' }) %>
+<body>
+<div class="app">
+  <%- include('partials/sidebar', { active: 'accounts', admin }) %>
+  <div class="main">
+    <div class="topbar">
+      <h2>账号管理</h2>
+      <div class="actions">
+        <button class="btn btn-primary btn-sm" onclick="openLoginModal()">正常登入 Telegram</button>
+        <button class="btn btn-primary btn-sm" onclick="openImportModal()">批量导入 Session</button>
+        <select id="check-concurrency" class="form-control" style="width:auto;display:inline-block;padding:4px 8px;font-size:13px;height:32px;vertical-align:middle">
+          <option value="3">并行 3</option>
+          <option value="5" selected>并行 5</option>
+          <option value="8">并行 8</option>
+          <option value="10">并行 10</option>
+        </select>
+        <button class="btn btn-warning btn-sm" id="test-run-btn" onclick="testRunAccounts()">检测全部</button>
+        <button class="btn btn-secondary btn-sm" id="runtime-refresh-btn" onclick="refreshRuntimeStatus()">刷新在线状态</button>
+        <button class="btn btn-secondary btn-sm" onclick="scanAccounts()">扫描导入</button>
+        <button class="btn btn-secondary btn-sm" onclick="location.reload()" title="刷新账号列表">🔄 刷新</button>
+      </div>
+    </div>
+    <div class="page-body">
+
+      <div class="card" style="background:#fffbeb;border-color:#fde68a;margin-bottom:20px">
+        <div class="card-body" style="padding:14px 18px;color:#92400e;font-size:13px;line-height:1.8">
+          <strong>如何添加账号：</strong>
+          推荐点击「正常登入 Telegram」生成独立 GramJS session。也可以「批量导入 Session」上传多个 <code>.session</code> 文件。
+        </div>
+      </div>
+
+      <!-- 筛选工具栏 -->
+      <div class="card" style="margin-bottom:10px;border-color:#cbd5e1">
+        <div class="card-body" style="padding:10px 14px;display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <span class="text-small text-muted">筛选：</span>
+          <select onchange="filterByGroup(this.value)" class="form-control" style="width:auto;min-width:200px">
+            <option value="">全部账号（<%= pagination.total %> 个）</option>
+            <% allGroups.forEach(function(g) {
+                 var pool = [];
+                 try { pool = JSON.parse(g.account_pool || '[]'); } catch(_) {}
+            %>
+              <option value="<%= g.id %>" <%= filterGroupId === g.id ? 'selected' : '' %>>
+                <%= g.group_name || g.group_id %>（<%= pool.length %> 号）
+              </option>
+            <% }) %>
+          </select>
+          <div style="display:flex;gap:6px">
+            <button onclick="filterByStatus('')"
+              class="btn btn-sm <%= filterStatus === null ? 'btn-primary' : 'btn-secondary' %>">全部</button>
+            <button onclick="filterByStatus('1')"
+              class="btn btn-sm <%= filterStatus === 1 ? 'btn-primary' : 'btn-secondary' %>"
+              style="<%= filterStatus === 1 ? '' : 'background:#dcfce7;color:#166534;border-color:#86efac' %>">启用</button>
+            <button onclick="filterByStatus('0')"
+              class="btn btn-sm <%= filterStatus === 0 ? 'btn-primary' : 'btn-secondary' %>"
+              style="<%= filterStatus === 0 ? '' : 'background:#fff1f2;color:#9f1239;border-color:#fda4af' %>">禁用</button>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button onclick="filterByRole('')"
+              class="btn btn-sm <%= !filterRole ? 'btn-primary' : 'btn-secondary' %>">全部角色</button>
+            <button onclick="filterByRole('sender')"
+              class="btn btn-sm <%= filterRole === 'sender' ? 'btn-primary' : 'btn-secondary' %>"
+              style="<%= filterRole === 'sender' ? '' : 'background:#fef3c7;color:#92400e;border-color:#fcd34d' %>">发卡号</button>
+            <button onclick="filterByRole('resolver')"
+              class="btn btn-sm <%= filterRole === 'resolver' ? 'btn-primary' : 'btn-secondary' %>"
+              style="<%= filterRole === 'resolver' ? '' : 'background:#dbeafe;color:#1e40af;border-color:#93c5fd' %>">解析号</button>
+            <button onclick="filterByRole('both')"
+              class="btn btn-sm <%= filterRole === 'both' ? 'btn-primary' : 'btn-secondary' %>">通用</button>
+          </div>
+          <div style="display:flex;gap:6px;align-items:center;flex:1;min-width:260px">
+            <input type="text" id="account-search" class="form-control"
+              style="min-width:220px"
+              value="<%= searchQuery || '' %>"
+              placeholder="搜索 ID / 手机号 / 账号名称"
+              onkeydown="if(event.key==='Enter') searchAccounts()">
+            <button class="btn btn-primary btn-sm" onclick="searchAccounts()">搜索</button>
+            <% if (searchQuery) { %>
+              <button class="btn btn-secondary btn-sm" onclick="clearAccountSearch()">清除</button>
+            <% } %>
+          </div>
+        </div>
+      </div>
+
+      <!-- 批量操作工具栏 -->
+      <div class="card" style="margin-bottom:14px;border-color:#cbd5e1">
+        <div class="card-body" style="padding:10px 14px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="text-small text-muted">已选 <strong id="batch-count" style="color:#1e293b">0</strong> 个账号</span>
+          <div class="batch-dropdown" id="batchDropdown">
+            <button class="btn btn-primary btn-sm" onclick="toggleBatchMenu(event)">批量操作 ▾</button>
+            <div class="batch-menu" id="batchMenu">
+              <div class="batch-menu-section">群组</div>
+              <div class="batch-menu-item" onclick="closeBatchMenu();batchOpenJoinGroup()">加入群组</div>
+              <div class="batch-menu-item" onclick="closeBatchMenu();batchOpenLeaveGroup()">退出群组</div>
+              <div class="batch-menu-sep"></div>
+              <div class="batch-menu-section">账号状态</div>
+              <div class="batch-menu-item" onclick="closeBatchMenu();batchAction('enable')">启用</div>
+              <div class="batch-menu-item" onclick="closeBatchMenu();batchAction('disable')">禁用</div>
+              <div class="batch-menu-item batch-menu-warn" onclick="closeBatchMenu();batchCheckAccounts()">检测健康</div>
+              <div class="batch-menu-sep"></div>
+              <div class="batch-menu-section">角色</div>
+              <div class="batch-menu-item" onclick="closeBatchMenu();batchSetRole('resolver')">设为解析号</div>
+              <div class="batch-menu-item" onclick="closeBatchMenu();batchSetRole('sender')">设为发卡号</div>
+              <div class="batch-menu-item" onclick="closeBatchMenu();batchSetRole('both')">设为通用</div>
+              <div class="batch-menu-sep"></div>
+              <div class="batch-menu-section">参数</div>
+              <div class="batch-menu-item" onclick="closeBatchMenu();batchOpenRename()">改名</div>
+              <div class="batch-menu-item" onclick="closeBatchMenu();batchOpenSetDelay()">修改发送延迟</div>
+              <div class="batch-menu-item batch-menu-warn" onclick="closeBatchMenu();batchOpen2fa()">🔑 修改 2FA 密码</div>
+              <div class="batch-menu-sep"></div>
+              <div class="batch-menu-item batch-menu-danger" onclick="closeBatchMenu();batchAction('delete')">删除账号</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-body" style="padding:0">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:36px"><input type="checkbox" id="check-all" onclick="toggleAll(this)"></th>
+                  <th>ID</th>
+                  <th>手机号</th>
+                  <th>账号名称</th>
+                  <th>角色</th>
+                  <th title="ResolvePhone / ImportContacts 能力" style="cursor:help">解析能力</th>
+                  <th title="sendContact 发名片能力" style="cursor:help">发卡能力</th>
+                  <th>所属群组</th>
+                  <th title="账号发送间隔ms；接单数量由群组管理决定" style="cursor:help">发送参数</th>
+                  <th>启用</th>
+                  <th>在线状态</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <% if (accounts.length === 0) { %>
+                  <tr class="empty-row">
+                    <td colspan="12">暂无账号，请使用正常登入、批量导入或扫描导入添加账号</td>
+                  </tr>
+                <% } %>
+                <% function abilityCellHtml(ab, st, lastError) {
+                     var stateBadge = {
+                       active:     'badge-on',
+                       weak:       'badge-warn',
+                       restricted: 'badge-err',
+                       dead:       'badge-err',
+                       flood:      'badge-warn',
+                       pending:    'badge-off',
+                       untested:   'badge-off',
+                     }[ab.state] || 'badge-off';
+                     var html = '<span class="badge ' + stateBadge + '"';
+                     if (ab.state === 'restricted' && lastError) {
+                       html += ' title="' + String(lastError).replace(/"/g, '&quot;') + '" style="cursor:help"';
+                     }
+                     html += '>' + ab.label + '</span>';
+                     // 显示成功率
+                     if (st && st.recentSampleSize >= 5) {
+                       var pct = Math.round((st.recentRate || 0) * 100);
+                       var color = pct >= 70 ? '#15803d' : pct >= 30 ? '#b45309' : '#b91c1c';
+                       html += '<div class="text-small mono" style="color:' + color + '">' + pct + '% · ' + st.recentSampleSize + ' 次</div>';
+                     } else if (st && st.totalAttempts > 0) {
+                       var pctAll = Math.round((st.overallRate || 0) * 100);
+                       var colorA = pctAll >= 70 ? '#15803d' : pctAll >= 30 ? '#b45309' : '#b91c1c';
+                       html += '<div class="text-small mono" style="color:' + colorA + '">' + pctAll + '% · ' + st.totalAttempts + ' 次</div>';
+                     }
+                     return html;
+                   }
+                %>
+                <% accounts.forEach(function(a) {
+                     var roleLabel = a.role === 'resolver' ? '解析号'
+                                   : a.role === 'sender' ? '发卡号'
+                                   : '通用';
+                     var roleBadge = a.role === 'resolver' ? 'badge-info'
+                                   : a.role === 'sender' ? 'badge-warn'
+                                   : 'badge-on';
+                %>
+                  <tr id="row-<%= a.id %>" <%= !a.status ? 'style="background:#fff1f2"' : '' %>>
+                    <td class="check-cell" onmousedown="cellCheckDown(event,this)" onmouseover="cellCheckOver(this)"><input type="checkbox" class="row-check" value="<%= a.id %>" onclick="event.preventDefault()"></td>
+                    <td><%= a.id %></td>
+                    <td class="mono"><%= a.phone_number || '-' %></td>
+                    <td>
+                      <strong><%= a.account_name || '-' %></strong>
+                      <div class="text-muted text-small"><%= a.session_type || 'telethon_sqlite' %></div>
+                    </td>
+                    <td>
+                      <span class="badge <%= roleBadge %>"><%= roleLabel %></span>
+                      <% if (a.suggestion && a.suggestion.suggestion) {
+                           var sLabel = a.suggestion.suggestion === 'resolver' ? '建议解析号' : a.suggestion.suggestion === 'sender' ? '建议发卡号' : '建议' + a.suggestion.suggestion;
+                      %>
+                        <div class="text-small" style="margin-top:3px">
+                          <span class="badge badge-info" style="cursor:help" title="<%= a.suggestion.reason %>">💡 <%= sLabel %></span>
+                          <button class="btn btn-secondary btn-xs" style="margin-left:4px;padding:2px 6px;font-size:11px"
+                            onclick="adoptSuggestion(<%= a.id %>, '<%= a.suggestion.suggestion %>')">采纳</button>
+                        </div>
+                      <% } %>
+                    </td>
+                    <td>
+                      <%- abilityCellHtml(a.abilities.resolve, a.stats, a.last_error) %>
+                      <% if (a.flood_until && a.abilities.resolve.state === 'flood') { %>
+                        <div class="text-muted text-small">至 <%= a.flood_until %></div>
+                      <% } %>
+                    </td>
+                    <td>
+                      <%- abilityCellHtml(a.abilities.send, a.sendStats, null) %>
+                    </td>
+                    <td>
+                      <% if (a.groups && a.groups.length > 0) { %>
+                        <% a.groups.slice(0, 3).forEach(function(grp) { %>
+                          <a href="/admin/accounts?group_id=<%= grp.id %>" class="badge badge-info" style="margin-right:3px;text-decoration:none;font-size:11px"><%= grp.name %></a>
+                        <% }) %>
+                        <% if (a.groups.length > 3) { %>
+                          <span class="text-muted text-small">+<%= a.groups.length - 3 %></span>
+                        <% } %>
+                      <% } else { %>
+                        <span class="text-muted text-small">-</span>
+                      <% } %>
+                    </td>
+                    <td class="text-small" style="white-space:nowrap;color:#475569">
+                      <span title="发送间隔毫秒">⏱ <%= a.send_delay_ms || 1500 %>ms</span>
+                    </td>
+                    <td>
+                      <span class="badge <%= a.status ? 'badge-on' : 'badge-off' %>">
+                        <%= a.status ? '启用' : '禁用' %>
+                      </span>
+                    </td>
+                    <td>
+                      <span class="badge badge-off runtime-status" data-account-id="<%= a.id %>" title="点击上方「刷新在线状态」查询">
+                        未查询
+                      </span>
+                    </td>
+                    <td>
+                      <div class="actions">
+                        <button class="btn btn-secondary btn-xs"
+                          onclick="checkOne(<%= a.id %>)">检测</button>
+                        <button class="btn btn-warning btn-xs"
+                          onclick="openEditModal(<%= JSON.stringify(a).replace(/'/g,'&apos;') %>)">编辑</button>
+                        <button class="btn btn-danger btn-xs"
+                          onclick="deleteAccount(<%= a.id %>, '<%= a.phone_number %>')">删除</button>
+                      </div>
+                    </td>
+                  </tr>
+                <% }) %>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 分页器 + 每页选择器 -->
+          <div style="padding:10px 16px;display:flex;align-items:center;justify-content:space-between;border-top:1px solid #e2e8f0;background:#fafbfc;flex-wrap:wrap;gap:10px">
+            <div class="text-small text-muted">
+              共 <strong><%= pagination.total %></strong> 个账号<% if (pagination.totalPages > 1) { %> · 第 <%= pagination.page %> / <%= pagination.totalPages %> 页<% } %>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px">
+              <% if (pagination.totalPages > 1) { %>
+                <% var qs = (filterGroupId ? '&group_id=' + filterGroupId : '') + (filterStatus !== null ? '&status=' + filterStatus : '') + (filterRole ? '&role=' + filterRole : '') + (searchQuery ? '&q=' + encodeURIComponent(searchQuery) : '') + '&per_page=' + pagination.perPage; %>
+                <div style="display:flex;gap:4px">
+                  <% if (pagination.page > 1) { %>
+                    <a class="btn btn-secondary btn-xs" href="?page=<%= pagination.page - 1 %><%= qs %>">上一页</a>
+                  <% } %>
+                  <% var maxPageButtons = 10;
+                     var halfPageButtons = Math.floor(maxPageButtons / 2);
+                     var startP = Math.max(1, pagination.page - halfPageButtons);
+                     var endP = Math.min(pagination.totalPages, startP + maxPageButtons - 1);
+                     startP = Math.max(1, endP - maxPageButtons + 1);
+                     for (var p = startP; p <= endP; p++) { %>
+                    <a class="btn <%= p === pagination.page ? 'btn-primary' : 'btn-secondary' %> btn-xs" href="?page=<%= p %><%= qs %>"><%= p %></a>
+                  <% } %>
+                  <% if (pagination.page < pagination.totalPages) { %>
+                    <a class="btn btn-secondary btn-xs" href="?page=<%= pagination.page + 1 %><%= qs %>">下一页</a>
+                  <% } %>
+                </div>
+              <% } %>
+              <select onchange="changePerPage(this.value)"
+                      style="padding:3px 6px;border:1px solid #cbd5e1;border-radius:4px;background:#fff;font-size:12px;color:#475569">
+                <option value="25" <%= pagination.perPage === 25 ? 'selected' : '' %>>25 / 页</option>
+                <option value="30" <%= pagination.perPage === 30 ? 'selected' : '' %>>30 / 页</option>
+                <option value="50" <%= pagination.perPage === 50 ? 'selected' : '' %>>50 / 页</option>
+                <option value="100" <%= pagination.perPage === 100 ? 'selected' : '' %>>100 / 页</option>
+                <option value="1000" <%= pagination.perPage === 1000 ? 'selected' : '' %>>全部</option>
+              </select>
+            </div>
+          </div>
+
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Join Group Modal -->
+<div class="modal-mask" id="joinGroupModal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3>批量加入群组</h3>
+      <button class="modal-close" onclick="closeModal('joinGroupModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label class="form-label">群组邀请链接或公开群 username <span style="color:#ef4444">*</span></label>
+        <input type="text" id="join-target" class="form-control" placeholder="https://t.me/+xxxx 或 @public_group">
+        <p style="font-size:12px;color:#94a3b8;margin-top:4px">
+          已勾选的账号会逐个加入此群组。Bot 机器人本身仍需人工添加到群组。
+        </p>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('joinGroupModal')">取消</button>
+      <button class="btn btn-primary" id="join-submit" onclick="submitJoinGroup()">开始加入</button>
+    </div>
+  </div>
+</div>
+
+<!-- 2FA 批量改密 Modal -->
+<div class="modal-mask" id="twoFaModal">
+  <div class="modal-box" style="max-width:560px">
+    <div class="modal-head">
+      <h3>🔑 批量修改 2FA 密码</h3>
+      <button class="modal-close" onclick="closeModal('twoFaModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="card" style="background:#fef3c7;border-color:#fde68a;margin-bottom:14px">
+        <div class="card-body" style="padding:10px 14px;color:#92400e;font-size:12px;line-height:1.7">
+          ⚠️ <strong>注意</strong>：会逐个连接账号修改 2FA。
+          <br>• 没设过 2FA 的号 → 直接设置新密码
+          <br>• 已有 2FA 的号 → 用「原密码」验证后改成新密码
+          <br>• 原密码错误的号会失败但不影响其他号
+          <br>• 修改过密码的号 24 小时内不能再改（Telegram 限制）
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label class="form-label">原密码（如果账号本来就有 2FA 才填，没有就留空）</label>
+        <input type="password" id="tfa-old" class="form-control" placeholder="买号时商家给的旧 2FA 密码">
+      </div>
+      <div class="form-group">
+        <label class="form-label">新密码 <span style="color:#ef4444">*</span></label>
+        <input type="password" id="tfa-new" class="form-control" placeholder="设置统一的新 2FA">
+      </div>
+      <div class="form-group">
+        <label class="form-label">密码提示（可选）</label>
+        <input type="text" id="tfa-hint" class="form-control" placeholder="hint">
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('twoFaModal')">取消</button>
+      <button class="btn btn-warning" id="tfa-submit" onclick="submitBatch2fa()">开始修改</button>
+    </div>
+  </div>
+</div>
+
+<!-- Rename Modal -->
+<div class="modal-mask" id="renameModal">
+  <div class="modal-box" style="max-width:420px">
+    <div class="modal-head">
+      <h3>✏️ 批量改名</h3>
+      <button class="modal-close" onclick="closeModal('renameModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label class="form-label">名称前缀 <span style="color:#ef4444">*</span></label>
+        <input type="text" id="rename-prefix" class="form-control" placeholder="例：牛逼名片">
+        <label style="display:flex;align-items:center;gap:6px;margin-top:10px;font-size:13px;color:#334155">
+          <input type="checkbox" id="rename-numbered">
+          <span>自动编号（例：牛逼名片1、牛逼名片2、牛逼名片3）</span>
+        </label>
+        <div class="text-muted text-small" style="margin-top:6px">未勾选时，所有选中账号都会改成相同名称。</div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('renameModal')">取消</button>
+      <button class="btn btn-primary" id="rename-submit" onclick="submitBatchRename()">确认改名</button>
+    </div>
+  </div>
+</div>
+
+<!-- Set Delay Modal -->
+<div class="modal-mask" id="setDelayModal">
+  <div class="modal-box" style="max-width:380px">
+    <div class="modal-head">
+      <h3>⏱ 批量修改发送延迟</h3>
+      <button class="modal-close" onclick="closeModal('setDelayModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label class="form-label">每条发送延迟（毫秒）<span style="color:#ef4444">*</span></label>
+        <input type="number" id="set-delay-val" class="form-control" min="0" max="60000" placeholder="默认 1500">
+        <div class="text-muted text-small" style="margin-top:6px">1000ms = 1秒，建议 1000–3000</div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('setDelayModal')">取消</button>
+      <button class="btn btn-primary" id="set-delay-submit" onclick="submitBatchSetDelay()">确认修改</button>
+    </div>
+  </div>
+</div>
+
+<!-- Leave Group Modal -->
+<div class="modal-mask" id="leaveGroupModal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3>批量退出群组</h3>
+      <button class="modal-close" onclick="closeModal('leaveGroupModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label class="form-label">群组邀请链接或公开群 username <span style="color:#ef4444">*</span></label>
+        <input type="text" id="leave-target" class="form-control" placeholder="https://t.me/+xxxx 或 @public_group">
+        <p style="font-size:12px;color:#94a3b8;margin-top:4px">
+          已勾选的账号会逐个退出此群组。不在群里的会自动跳过。
+        </p>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('leaveGroupModal')">取消</button>
+      <button class="btn btn-danger" id="leave-submit" onclick="submitLeaveGroup()">开始退出</button>
+    </div>
+  </div>
+</div>
+
+<!-- Import Modal -->
+<div class="modal-mask" id="importModal">
+  <div class="modal-box" style="max-width:600px">
+    <div class="modal-head">
+      <h3>批量导入 Session</h3>
+      <button class="modal-close" onclick="closeModal('importModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label class="form-label">导入后角色</label>
+        <select id="import-role" class="form-control">
+          <option value="both">通用（解析+发卡）</option>
+          <option value="resolver">解析号（专门做号码解析）</option>
+          <option value="sender">发卡号（专门发送名片）</option>
+        </select>
+        <p style="font-size:12px;color:#94a3b8;margin-top:4px">
+          建议把信誉好的老号设为「解析号」，消耗品设为「发卡号」，避免相互污染。
+        </p>
+      </div>
+
+      <div class="form-group">
+        <label class="form-label">方式 1：上传 Telethon <code>.session</code> 文件</label>
+        <input type="file" id="import-files" class="form-control" multiple accept=".session">
+        <p style="font-size:12px;color:#94a3b8;margin-top:4px">
+          支持多选，文件名建议为手机号（如 <code>+8613800000000.session</code>），系统会自动解析 dc_id 并入库。
+        </p>
+      </div>
+
+      <div style="text-align:center;color:#94a3b8;font-size:12px;margin:14px 0">— 或 —</div>
+
+      <div class="form-group">
+        <label class="form-label">方式 2：粘贴 GramJS StringSession（每行一个）</label>
+        <textarea id="import-strings" class="form-control" rows="6" style="font-family:monospace;font-size:12px"
+          placeholder="支持以下三种格式：&#10;1AbcDef...&#10;+8613800000000:1AbcDef...&#10;+8613800000000|账号名|1AbcDef..."></textarea>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('importModal')">取消</button>
+      <button class="btn btn-primary" id="import-submit" onclick="submitImport()">开始导入</button>
+    </div>
+  </div>
+</div>
+
+<!-- Login Modal -->
+<div class="modal-mask" id="loginModal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3>正常登入 Telegram</h3>
+      <button class="modal-close" onclick="closeModal('loginModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="login-id">
+      <div id="login-step-start">
+        <div class="form-group">
+          <label class="form-label">手机号 <span style="color:#ef4444">*</span></label>
+          <input type="text" id="login-phone" class="form-control" placeholder="+8613800000000">
+          <p style="font-size:12px;color:#94a3b8;margin-top:4px">验证码通常会发送到 Telegram App，也可能是短信。API 身份使用系统默认配置。</p>
+        </div>
+      </div>
+      <div id="login-step-code" style="display:none">
+        <div class="form-group">
+          <label class="form-label">验证码 <span style="color:#ef4444">*</span></label>
+          <input type="text" id="login-code" class="form-control" placeholder="输入 Telegram 验证码">
+          <p id="login-code-hint" style="font-size:12px;color:#94a3b8;margin-top:4px">
+            请先查看该手机号已登入的 Telegram App 或 Telegram 官方聊天，验证码通常优先发到 App，不一定是短信。
+          </p>
+        </div>
+      </div>
+      <div id="login-step-password" style="display:none">
+        <div class="form-group">
+          <label class="form-label">2FA 密码 <span style="color:#ef4444">*</span></label>
+          <input type="password" id="login-password" class="form-control" placeholder="输入两步验证密码">
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('loginModal')">取消</button>
+      <button class="btn btn-primary" id="login-submit" onclick="submitLoginStart()">发送验证码</button>
+    </div>
+  </div>
+</div>
+
+<!-- Edit Modal -->
+<div class="modal-mask" id="editModal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3>编辑账号</h3>
+      <button class="modal-close" onclick="closeModal('editModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="edit-id">
+      <div class="form-group">
+        <label class="form-label">账号名称 <span style="color:#ef4444">*</span></label>
+        <input type="text" id="edit-name" class="form-control">
+      </div>
+      <div class="form-group">
+        <label class="form-label">状态</label>
+        <select id="edit-status" class="form-control">
+          <option value="1">启用（运行中）</option>
+          <option value="0">禁用</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">角色</label>
+        <select id="edit-role" class="form-control">
+          <option value="both">通用（解析+发卡）</option>
+          <option value="resolver">解析号</option>
+          <option value="sender">发卡号</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">每条发送延迟（毫秒）</label>
+        <input type="number" id="edit-delay" class="form-control" min="0">
+        <p style="font-size:12px;color:#94a3b8;margin-top:4px">建议 500ms 以上，避免触发 Telegram 限制</p>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('editModal')">取消</button>
+      <button class="btn btn-primary" id="edit-submit" onclick="submitEdit()">保存</button>
+    </div>
+  </div>
+</div>
+
+<%- include('partials/toast') %>
+<script>
+var loginStep = 'start';
+
+function filterByGroup(groupId) {
+  var url = new URL(window.location);
+  if (groupId) url.searchParams.set('group_id', groupId);
+  else url.searchParams.delete('group_id');
+  url.searchParams.set('page', '1');
+  window.location = url;
+}
+
+function filterByStatus(status) {
+  var url = new URL(window.location);
+  if (status !== '') url.searchParams.set('status', status);
+  else url.searchParams.delete('status');
+  url.searchParams.set('page', '1');
+  window.location = url;
+}
+
+function filterByRole(role) {
+  var url = new URL(window.location);
+  if (role) url.searchParams.set('role', role);
+  else url.searchParams.delete('role');
+  url.searchParams.set('page', '1');
+  window.location = url;
+}
+
+function searchAccounts() {
+  var keyword = document.getElementById('account-search').value.trim();
+  var url = new URL(window.location);
+  if (keyword) url.searchParams.set('q', keyword);
+  else url.searchParams.delete('q');
+  url.searchParams.set('page', '1');
+  window.location = url;
+}
+
+function clearAccountSearch() {
+  var url = new URL(window.location);
+  url.searchParams.delete('q');
+  url.searchParams.set('page', '1');
+  window.location = url;
+}
+
+function changePerPage(perPage) {
+  var url = new URL(window.location);
+  url.searchParams.set('per_page', perPage);
+  url.searchParams.set('page', '1');
+  window.location = url;
+}
+
+async function adoptSuggestion(id, role) {
+  try {
+    await apiFetch('/admin/accounts/' + id + '/role', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role: role }),
+    });
+    showToast('已采纳建议，角色更新为 ' + role, 'ok');
+    setTimeout(() => location.reload(), 700);
+  } catch(e) { showToast(e.message, 'err'); }
+}
+
+// ── 勾选格整格点击 + 拖拽连续勾选 ──────────────────
+var _dragActive = false, _dragTargetState = false;
+document.addEventListener('mouseup', function() { _dragActive = false; });
+function cellCheckDown(e, td) {
+  if (e.button !== 0) return;
+  var cb = td.querySelector('.row-check');
+  if (!cb) return;
+  e.preventDefault();
+  _dragActive = true;
+  _dragTargetState = !cb.checked;
+  cb.checked = _dragTargetState;
+  updateBatchCount();
+}
+function cellCheckOver(td) {
+  if (!_dragActive) return;
+  var cb = td.querySelector('.row-check');
+  if (!cb) return;
+  cb.checked = _dragTargetState;
+  updateBatchCount();
+}
+
+// ── 批量勾选 ───────────────────────────────────────
+function getCheckedIds() {
+  return Array.from(document.querySelectorAll('.row-check:checked')).map(c => parseInt(c.value));
+}
+function updateBatchCount() {
+  document.getElementById('batch-count').textContent = getCheckedIds().length;
+  var allChecks = document.querySelectorAll('.row-check');
+  var checked = document.querySelectorAll('.row-check:checked');
+  var headCheck = document.getElementById('check-all');
+  if (headCheck) {
+    headCheck.checked = allChecks.length > 0 && checked.length === allChecks.length;
+    headCheck.indeterminate = checked.length > 0 && checked.length < allChecks.length;
+  }
+}
+function toggleAll(el) {
+  document.querySelectorAll('.row-check').forEach(c => { c.checked = el.checked; });
+  updateBatchCount();
+}
+function getBatchConcurrency() {
+  return parseInt((document.getElementById('check-concurrency') || {}).value) || 5;
+}
+
+function renderRuntimeBadge(el, status) {
+  var label = '离线';
+  var cls = 'badge-off';
+  var title = '';
+  if (status) {
+    if (status.online || status.state === 'online') {
+      label = '在线';
+      cls = 'badge-on';
+      title = status.connectedAt ? ('连线时间：' + status.connectedAt) : '';
+    } else if (status.state === 'connecting') {
+      label = '连线中';
+      cls = 'badge-warn';
+    } else if (status.state === 'failed') {
+      label = '连线失败';
+      cls = 'badge-err';
+      title = status.lastError || '';
+    } else {
+      label = '离线';
+      cls = 'badge-off';
+      title = status.lastError || '';
+    }
+  }
+  el.className = 'badge runtime-status ' + cls;
+  el.textContent = label;
+  el.title = title || '最后更新：' + new Date().toLocaleString();
+}
+
+async function refreshRuntimeStatus() {
+  var badges = Array.from(document.querySelectorAll('.runtime-status[data-account-id]'));
+  if (!badges.length) return;
+  var ids = badges.map(function(el) { return el.getAttribute('data-account-id'); }).filter(Boolean);
+  var btn = document.getElementById('runtime-refresh-btn');
+  if (btn) { btn.disabled = true; btn.textContent = '刷新中...'; }
+  try {
+    var resp = await apiFetch('/admin/accounts/runtime-status?ids=' + encodeURIComponent(ids.join(',')));
+    var map = {};
+    (resp.statuses || []).forEach(function(s) { map[String(s.accountId)] = s; });
+    badges.forEach(function(el) {
+      renderRuntimeBadge(el, map[String(el.getAttribute('data-account-id'))]);
+    });
+    var summary = resp.summary || {};
+    showToast('在线状态已刷新：在线 ' + (summary.online || 0) + ' / ' + (summary.total || badges.length), 'ok');
+  } catch(e) {
+    showToast(e.message, 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '刷新在线状态'; }
+  }
+}
+
+function reloadAndRefreshRuntimeStatus(delayMs) {
+  try { sessionStorage.setItem('refreshAccountRuntimeStatus', '1'); } catch (_) {}
+  setTimeout(function() { location.reload(); }, delayMs || 1000);
+}
+
+document.addEventListener('DOMContentLoaded', function() {
+  var shouldRefresh = false;
+  try {
+    shouldRefresh = sessionStorage.getItem('refreshAccountRuntimeStatus') === '1';
+    sessionStorage.removeItem('refreshAccountRuntimeStatus');
+  } catch (_) {}
+  if (shouldRefresh) {
+    setTimeout(refreshRuntimeStatus, 300);
+  }
+});
+
+async function batchAction(action) {
+  var ids = getCheckedIds();
+  if (ids.length === 0) { showToast('请先勾选账号', 'err'); return; }
+  var labels = { enable: '启用', disable: '禁用', delete: '删除', check: '检测' };
+  var label = labels[action] || action;
+  if (action === 'delete') {
+    if (!confirm('确认删除已勾选的 ' + ids.length + ' 个账号？\n会同时移除 telegram/ 目录下的 session 文件。')) return;
+  }
+  try {
+    var result = await apiFetch('/admin/accounts/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: action, account_ids: ids, concurrency: getBatchConcurrency() }),
+    });
+    var msg = label + '完成';
+    if (result.updated !== undefined) msg += ': ' + result.updated + ' 个';
+    if (result.deletedFiles !== undefined) msg += '，删除文件 ' + result.deletedFiles + ' 个';
+    if (result.results) {
+      var ok = result.results.filter(r => r.status === 'active' || r.status === 'unknown').length;
+      msg += ': 正常 ' + ok + ' / ' + result.results.length;
+    }
+    showToast(msg, 'ok');
+    setTimeout(() => location.reload(), 900);
+  } catch(e) { showToast(e.message, 'err'); }
+}
+
+async function batchCheckAccounts() {
+  var ids = getCheckedIds();
+  if (ids.length === 0) { showToast('请先勾选账号', 'err'); return; }
+  var concurrency = parseInt((document.getElementById('check-concurrency') || {}).value) || 5;
+  if (!confirm('对已勾选的 ' + ids.length + ' 个账号进行健康检测？')) return;
+  var btn = document.getElementById('test-run-btn');
+  if (btn) { btn.disabled = true; btn.textContent = '启动检测...'; }
+  try {
+    var startResp = await apiFetch('/admin/accounts/test-run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: ids, concurrency: concurrency }),
+    });
+    if (!startResp.jobId) throw new Error('未获取到任务 ID');
+    showToast('检测已开始，共 ' + startResp.total + ' 个账号（并行 ' + concurrency + '）', 'ok');
+    var st = await pollCheckJob(startResp.jobId, btn, '检测');
+    var s = st.summary || {};
+    var msg = '完成：正常 ' + (s.active || 0) + '，限制 ' + (s.restricted || 0)
+      + '，封号 ' + (s.banned || 0) + '，限速 ' + (s.flood || 0);
+    showToast(msg, (s.restricted || s.banned || s.flood) ? 'err' : 'ok');
+    reloadAndRefreshRuntimeStatus(1500);
+  } catch(e) {
+    showToast(e.message, 'err');
+    if (btn) { btn.disabled = false; btn.textContent = '检测全部'; }
+    destroyLivePanel();
+  }
+}
+
+async function batchSetRole(role) {
+  var ids = getCheckedIds();
+  if (ids.length === 0) { showToast('请先勾选账号', 'err'); return; }
+  try {
+    var result = await apiFetch('/admin/accounts/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'set_role', role: role, account_ids: ids, concurrency: getBatchConcurrency() }),
+    });
+    showToast('已更新 ' + result.updated + ' 个账号的角色为 ' + role, 'ok');
+    setTimeout(() => location.reload(), 900);
+  } catch(e) { showToast(e.message, 'err'); }
+}
+
+function batchOpenJoinGroup() {
+  var ids = getCheckedIds();
+  if (ids.length === 0) { showToast('请先勾选要加群的账号', 'err'); return; }
+  document.getElementById('join-target').value = '';
+  document.getElementById('join-submit').disabled = false;
+  document.getElementById('join-submit').textContent = '加入（' + ids.length + ' 个账号）';
+  document.getElementById('joinGroupModal').classList.add('show');
+}
+
+// ── 批量菜单 下拉控制 ──────────────────────────────
+function toggleBatchMenu(e) {
+  e.stopPropagation();
+  var menu = document.getElementById('batchMenu');
+  var btn = e.currentTarget;
+  var rect = btn.getBoundingClientRect();
+  menu.style.top  = (rect.bottom + 4) + 'px';
+  menu.style.left = rect.left + 'px';
+  menu.classList.toggle('show');
+}
+function closeBatchMenu() {
+  document.getElementById('batchMenu').classList.remove('show');
+}
+document.addEventListener('click', function(e) {
+  if (!document.getElementById('batchDropdown').contains(e.target)) closeBatchMenu();
+});
+
+// ── 发送延迟 ────────────────────────────────────────
+function batchOpenSetDelay() {
+  var ids = getCheckedIds();
+  if (ids.length === 0) { showToast('请先勾选账号', 'err'); return; }
+  document.getElementById('set-delay-val').value = '';
+  document.getElementById('set-delay-submit').disabled = false;
+  document.getElementById('set-delay-submit').textContent = '确认修改（' + ids.length + ' 个账号）';
+  document.getElementById('setDelayModal').classList.add('show');
+}
+async function submitBatchSetDelay() {
+  var ids = getCheckedIds();
+  var val = parseInt(document.getElementById('set-delay-val').value);
+  if (isNaN(val) || val < 0) { showToast('请填写有效延迟（≥0ms）', 'err'); return; }
+  var btn = document.getElementById('set-delay-submit');
+  btn.disabled = true; btn.textContent = '修改中...';
+  try {
+    var result = await apiFetch('/admin/accounts/batch', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'set_delay', account_ids: ids, value: val }),
+    });
+    showToast('发送延迟修改完成：' + result.updated + ' 个账号', 'ok');
+    closeModal('setDelayModal');
+    setTimeout(() => location.reload(), 700);
+  } catch(e) {
+    showToast(e.message, 'err');
+    btn.disabled = false;
+    btn.textContent = '确认修改（' + ids.length + ' 个账号）';
+  }
+}
+
+function batchOpenRename() {
+  var ids = getCheckedIds();
+  if (ids.length === 0) { showToast('请先勾选要改名的账号', 'err'); return; }
+  document.getElementById('rename-prefix').value = '';
+  document.getElementById('rename-numbered').checked = false;
+  document.getElementById('rename-submit').disabled = false;
+  document.getElementById('rename-submit').textContent = '确认改名（' + ids.length + ' 个账号）';
+  document.getElementById('renameModal').classList.add('show');
+}
+
+async function submitBatchRename() {
+  var ids = getCheckedIds();
+  if (ids.length === 0) { showToast('请先勾选账号', 'err'); return; }
+  var prefix = document.getElementById('rename-prefix').value.trim();
+  var numbered = document.getElementById('rename-numbered').checked;
+  if (!prefix) { showToast('请填写名称前缀', 'err'); return; }
+  var btn = document.getElementById('rename-submit');
+  btn.disabled = true; btn.textContent = '改名中...';
+  try {
+    var result = await apiFetch('/admin/accounts/batch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'rename', account_ids: ids, prefix: prefix, numbered: numbered, concurrency: getBatchConcurrency() }),
+    });
+    if (result.failed) {
+      showToast('Telegram 改名完成：成功 ' + result.updated + ' 个，失败 ' + result.failed + ' 个', 'err');
+    } else {
+      showToast('Telegram 改名完成：' + result.updated + ' 个账号', 'ok');
+    }
+    closeModal('renameModal');
+    setTimeout(() => location.reload(), 700);
+  } catch(e) {
+    showToast(e.message, 'err');
+    btn.disabled = false;
+    btn.textContent = '确认改名（' + ids.length + ' 个账号）';
+  }
+}
+
+function batchOpen2fa() {
+  var ids = getCheckedIds();
+  if (ids.length === 0) { showToast('请先勾选要改密的账号', 'err'); return; }
+  document.getElementById('tfa-old').value = '';
+  document.getElementById('tfa-new').value = '';
+  document.getElementById('tfa-hint').value = '';
+  document.getElementById('tfa-submit').disabled = false;
+  document.getElementById('tfa-submit').textContent = '开始修改（' + ids.length + ' 个账号）';
+  document.getElementById('twoFaModal').classList.add('show');
+}
+
+async function submitBatch2fa() {
+  var ids = getCheckedIds();
+  if (ids.length === 0) { showToast('请先勾选账号', 'err'); return; }
+  var newPwd = document.getElementById('tfa-new').value.trim();
+  if (!newPwd) { showToast('新密码不能为空', 'err'); return; }
+  if (!confirm('确认要为 ' + ids.length + ' 个账号修改 2FA 密码？\n串行执行约耗时 ' + (ids.length * 4) + ' 秒。')) return;
+
+  var btn = document.getElementById('tfa-submit');
+  btn.disabled = true; btn.textContent = '修改中，请勿关闭...';
+  try {
+    var result = await apiFetch('/admin/accounts/batch-2fa', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        account_ids: ids,
+        old_password: document.getElementById('tfa-old').value,
+        new_password: newPwd,
+        hint: document.getElementById('tfa-hint').value,
+      })
+    });
+    var s = result.summary || {};
+    var msg = '完成：成功 ' + s.ok + ' / 失败 ' + s.failed;
+    showToast(msg, s.failed ? 'err' : 'ok');
+    // 失败明细打到 console
+    var failures = (result.results || []).filter(r => !r.ok);
+    if (failures.length) {
+      console.warn('[2FA] 失败明细:', failures);
+      var detail = failures.slice(0, 10).map(f => f.phone + ': ' + f.reason).join('\n');
+      alert('失败明细（前 10 个）：\n\n' + detail + (failures.length > 10 ? '\n\n...（其余在浏览器控制台）' : ''));
+    }
+    closeModal('twoFaModal');
+  } catch(e) {
+    showToast(e.message, 'err');
+    btn.disabled = false; btn.textContent = '开始修改';
+  }
+}
+
+function batchOpenLeaveGroup() {
+  var ids = getCheckedIds();
+  if (ids.length === 0) { showToast('请先勾选要退群的账号', 'err'); return; }
+  document.getElementById('leave-target').value = '';
+  document.getElementById('leave-submit').disabled = false;
+  document.getElementById('leave-submit').textContent = '退出（' + ids.length + ' 个账号）';
+  document.getElementById('leaveGroupModal').classList.add('show');
+}
+
+async function submitLeaveGroup() {
+  var btn = document.getElementById('leave-submit');
+  var ids = getCheckedIds();
+  if (ids.length === 0) { showToast('请先勾选账号', 'err'); return; }
+  if (!confirm('确认让 ' + ids.length + ' 个账号退出此群组？')) return;
+  btn.disabled = true; btn.textContent = '退出中...';
+  try {
+    var result = await apiFetch('/admin/accounts/leave-group', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        target: document.getElementById('leave-target').value,
+        account_ids: ids,
+        concurrency: getBatchConcurrency(),
+      })
+    });
+    showToast('退出完成：成功 ' + (result.success || 0) + '，失败 ' + (result.failed || 0), result.failed ? 'err' : 'ok');
+    closeModal('leaveGroupModal');
+  } catch(e) {
+    showToast(e.message, 'err');
+    btn.disabled = false;
+    btn.textContent = '开始退出';
+  }
+}
+
+async function scanAccounts() {
+  try {
+    await apiFetch('/admin/accounts/scan', { method: 'POST' });
+    showToast('扫描完成，正在刷新...', 'ok');
+    setTimeout(() => location.reload(), 800);
+  } catch(e) { showToast(e.message, 'err'); }
+}
+
+function openJoinGroupModal() {
+  document.getElementById('join-target').value = '';
+  document.getElementById('join-submit').disabled = false;
+  document.getElementById('join-submit').textContent = '开始加入';
+  document.getElementById('joinGroupModal').classList.add('show');
+}
+
+async function submitJoinGroup() {
+  var btn = document.getElementById('join-submit');
+  var ids = getCheckedIds();
+  if (ids.length === 0) {
+    showToast('请先勾选要加群的账号', 'err');
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = '加入中...';
+  try {
+    var result = await apiFetch('/admin/accounts/join-group', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        target: document.getElementById('join-target').value,
+        account_ids: ids,
+        concurrency: getBatchConcurrency(),
+      })
+    });
+    showToast('加入完成：成功 ' + (result.success || 0) + '，失败 ' + (result.failed || 0) + '（共 ' + (result.total || 0) + ' 个）', result.failed ? 'err' : 'ok');
+    closeModal('joinGroupModal');
+  } catch(e) {
+    showToast(e.message, 'err');
+    btn.disabled = false;
+    btn.textContent = '开始加入';
+  }
+}
+
+function ensureLivePanel() {
+  var panel = document.getElementById('live-check-panel');
+  if (!panel) {
+    panel = document.createElement('div');
+    panel.id = 'live-check-panel';
+    panel.style.cssText = 'position:fixed;right:20px;bottom:20px;width:360px;max-height:60vh;background:#1e293b;color:#e2e8f0;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,.3);z-index:9999;display:flex;flex-direction:column;font-size:13px;overflow:hidden';
+    panel.innerHTML = '<div id="live-check-head" style="padding:10px 14px;background:#0f172a;font-weight:600;display:flex;justify-content:space-between;align-items:center"><span>实时检测</span><span id="live-check-progress" style="font-weight:400;color:#94a3b8">0 / 0</span></div><div id="live-check-bar" style="height:3px;background:#0f172a"><div id="live-check-bar-fill" style="height:100%;background:#3b82f6;width:0%;transition:width 0.3s"></div></div><div id="live-check-list" style="overflow-y:auto;padding:6px 0"></div>';
+    document.body.appendChild(panel);
+  }
+  return panel;
+}
+function destroyLivePanel() {
+  var p = document.getElementById('live-check-panel');
+  if (p) p.remove();
+}
+function statusColor(s) {
+  return s === 'active'   ? '#22c55e'
+       : s === 'unknown'  ? '#f59e0b'
+       : s === 'banned'   ? '#ef4444'
+       : s === 'restricted'? '#f97316'
+       : s === 'flood'    ? '#eab308'
+       : '#94a3b8';
+}
+function statusIcon(s) {
+  return s === 'active'   ? '✓'
+       : s === 'unknown'  ? '?'
+       : s === 'banned'   ? '✗'
+       : s === 'restricted'? '!'
+       : s === 'flood'    ? '⏱'
+       : '·';
+}
+function appendLiveLog(result) {
+  var list = document.getElementById('live-check-list');
+  if (!list) return;
+  var item = document.createElement('div');
+  var labels = { active:'正常', unknown:'待定', banned:'封号·已删', restricted:'限制', flood:'限速', error:'错误' };
+  item.style.cssText = 'padding:6px 14px;border-bottom:1px solid #334155;display:flex;align-items:flex-start;gap:8px';
+  item.innerHTML = '<span style="color:' + statusColor(result.status) + ';font-weight:bold;width:14px;flex-shrink:0">' + statusIcon(result.status) + '</span>' +
+                   '<div style="flex:1;min-width:0">' +
+                   '<div style="display:flex;justify-content:space-between;gap:8px"><span class="mono" style="color:#e2e8f0">' + (result.phone || ('#' + result.id)) + '</span>' +
+                   '<span style="color:' + statusColor(result.status) + ';font-size:12px">' + (labels[result.status] || result.status) + '</span></div>' +
+                   (result.reason ? '<div style="color:#94a3b8;font-size:11px;margin-top:2px;word-break:break-all">' + String(result.reason).slice(0, 80) + '</div>' : '') +
+                   '</div>';
+  list.appendChild(item);
+  list.scrollTop = list.scrollHeight;
+}
+
+async function pollCheckJob(jobId, btn, btnLabel) {
+  ensureLivePanel();
+  var renderedCount = 0;
+  while (true) {
+    await new Promise(r => setTimeout(r, 1500));
+    let st;
+    try {
+      st = await apiFetch('/admin/accounts/test-run/status?jobId=' + encodeURIComponent(jobId));
+    } catch (e) {
+      console.warn('[poll]', e.message);
+      continue;
+    }
+    if (btn) btn.textContent = '检测中 ' + st.done + ' / ' + st.total + '（' + st.progress + '%）';
+    var prog = document.getElementById('live-check-progress');
+    if (prog) prog.textContent = st.done + ' / ' + st.total;
+    var bar = document.getElementById('live-check-bar-fill');
+    if (bar) bar.style.width = st.progress + '%';
+    // 渲染新出现的结果
+    if (st.results && st.results.length > renderedCount) {
+      for (var i = renderedCount; i < st.results.length; i++) {
+        appendLiveLog(st.results[i]);
+      }
+      renderedCount = st.results.length;
+    }
+    if (st.finished) return st;
+  }
+}
+
+async function testRunAccounts() {
+  if (!confirm('三层检测：1) 存活 2) 基线能力 3) 历史成功率\n• banned → 异常/无法登入\n• restricted → 异常/限制\n• flood → 异常/限速中（标记恢复时间）\n是否继续？')) return;
+  var concurrency = parseInt(document.getElementById('check-concurrency').value) || 5;
+  var btn = document.getElementById('test-run-btn');
+  btn.disabled = true;
+  btn.textContent = '启动检测...';
+  try {
+    var startResp = await apiFetch('/admin/accounts/test-run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ concurrency: concurrency }),
+    });
+    if (!startResp.jobId) throw new Error('未获取到任务 ID');
+    showToast('检测已开始，共 ' + startResp.total + ' 个账号', 'ok');
+    var st = await pollCheckJob(startResp.jobId, btn, '检测');
+    var s = st.summary || {};
+    var msg = '完成：正常 ' + (s.active || 0)
+      + '，限制 ' + (s.restricted || 0)
+      + '，封号已删除 ' + (s.banned || 0)
+      + '，限速 ' + (s.flood || 0)
+      + '，错误 ' + (s.error || 0);
+    showToast(msg, (s.restricted || s.banned || s.error) ? 'err' : 'ok');
+    // 在面板顶部添加"完成"按钮供用户主动关闭，3 秒后自动刷新
+    addPanelDoneButton();
+    reloadAndRefreshRuntimeStatus(3000);
+  } catch(e) {
+    showToast(e.message, 'err');
+    btn.disabled = false;
+    btn.textContent = '检测全部';
+    destroyLivePanel();
+  }
+}
+
+function addPanelDoneButton() {
+  var head = document.getElementById('live-check-head');
+  if (!head || document.getElementById('live-check-close')) return;
+  var btn = document.createElement('button');
+  btn.id = 'live-check-close';
+  btn.textContent = '关闭';
+  btn.style.cssText = 'background:#3b82f6;color:#fff;border:none;border-radius:4px;padding:3px 10px;cursor:pointer;font-size:12px;margin-left:8px';
+  btn.onclick = function() { location.reload(); };
+  head.appendChild(btn);
+}
+
+async function checkOne(id) {
+  try {
+    var startResp = await apiFetch('/admin/accounts/test-run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: id }),
+    });
+    if (!startResp.jobId) throw new Error('未获取到任务 ID');
+    var st = await pollCheckJob(startResp.jobId, null);
+    var r = (st.results && st.results[0]) || {};
+    showToast('检测完成：' + r.status + ' — ' + (r.reason || ''), r.status === 'active' || r.status === 'unknown' ? 'ok' : 'err');
+    addPanelDoneButton();
+    reloadAndRefreshRuntimeStatus(1500);
+  } catch(e) {
+    showToast(e.message, 'err');
+    destroyLivePanel();
+  }
+}
+
+function setLoginStep(step) {
+  loginStep = step;
+  document.getElementById('login-step-start').style.display = step === 'start' ? '' : 'none';
+  document.getElementById('login-step-code').style.display = step === 'code' ? '' : 'none';
+  document.getElementById('login-step-password').style.display = step === 'password' ? '' : 'none';
+  var btn = document.getElementById('login-submit');
+  btn.disabled = false;
+  btn.textContent = step === 'start'
+    ? '发送验证码'
+    : (step === 'code' ? '验证登入' : '提交 2FA 密码');
+  btn.onclick = step === 'start'
+    ? submitLoginStart
+    : (step === 'code' ? submitLoginCode : submitLoginPassword);
+}
+
+function openLoginModal() {
+  document.getElementById('login-id').value = '';
+  document.getElementById('login-code').value = '';
+  document.getElementById('login-password').value = '';
+  setLoginStep('start');
+  document.getElementById('loginModal').classList.add('show');
+}
+
+function finishLogin(user) {
+  showToast('登入成功：' + (user.username ? '@' + user.username : user.phone || user.id), 'ok');
+  setTimeout(() => location.reload(), 900);
+}
+
+async function submitLoginStart() {
+  var btn = document.getElementById('login-submit');
+  btn.disabled = true; btn.textContent = '发送中...';
+  try {
+    var result = await apiFetch('/admin/accounts/login/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        phone:    document.getElementById('login-phone').value,
+      })
+    });
+    document.getElementById('login-id').value = result.loginId;
+    document.getElementById('login-code-hint').textContent = result.isCodeViaApp
+      ? 'Telegram 已确认发码成功：验证码发到了该手机号已登入的 Telegram App，不是短信。请打开该账号当前已登录的 Telegram 客户端或 Telegram 官方聊天查看。'
+      : '验证码已发送，请查看短信/电话或 Telegram App。';
+    showToast(result.isCodeViaApp ? '验证码已发送到 Telegram App' : '验证码已发送', 'ok');
+    setLoginStep('code');
+  } catch(e) {
+    showToast(e.message, 'err');
+    setLoginStep('start');
+  }
+}
+
+async function submitLoginCode() {
+  var btn = document.getElementById('login-submit');
+  btn.disabled = true; btn.textContent = '验证中...';
+  try {
+    var result = await apiFetch('/admin/accounts/login/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        login_id: document.getElementById('login-id').value,
+        code:     document.getElementById('login-code').value,
+      })
+    });
+    if (result.status === 'PASSWORD_REQUIRED') {
+      showToast('该账号需要 2FA 密码', 'ok');
+      setLoginStep('password');
+      return;
+    }
+    finishLogin(result.user || {});
+  } catch(e) {
+    showToast(e.message, 'err');
+    setLoginStep('code');
+  }
+}
+
+async function submitLoginPassword() {
+  var btn = document.getElementById('login-submit');
+  btn.disabled = true; btn.textContent = '登入中...';
+  try {
+    var result = await apiFetch('/admin/accounts/login/password', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        login_id: document.getElementById('login-id').value,
+        password: document.getElementById('login-password').value,
+      })
+    });
+    finishLogin(result.user || {});
+  } catch(e) {
+    showToast(e.message, 'err');
+    setLoginStep('password');
+  }
+}
+
+function openEditModal(a) {
+  document.getElementById('edit-id').value = a.id;
+  document.getElementById('edit-name').value = a.account_name || '';
+  document.getElementById('edit-status').value = String(a.status);
+  document.getElementById('edit-role').value = a.role || 'both';
+  document.getElementById('edit-delay').value = a.send_delay_ms;
+  document.getElementById('editModal').classList.add('show');
+}
+
+function openImportModal() {
+  document.getElementById('import-role').value = 'both';
+  document.getElementById('import-files').value = '';
+  document.getElementById('import-strings').value = '';
+  document.getElementById('importModal').classList.add('show');
+}
+
+async function submitImport() {
+  var role = document.getElementById('import-role').value;
+  var files = document.getElementById('import-files').files;
+  var strings = document.getElementById('import-strings').value.trim();
+
+  if (!files.length && !strings) {
+    showToast('请上传文件或粘贴 StringSession', 'err');
+    return;
+  }
+  var btn = document.getElementById('import-submit');
+  btn.disabled = true; btn.textContent = '导入中...';
+
+  var totalInserted = 0, totalUpdated = 0, totalFailed = 0, failures = [];
+
+  try {
+    if (files.length) {
+      var fd = new FormData();
+      for (var i = 0; i < files.length; i++) fd.append('files', files[i]);
+      fd.append('role', role);
+      var resp1 = await fetch('/admin/accounts/import/files', { method: 'POST', body: fd, credentials: 'same-origin' });
+      var data1 = await resp1.json();
+      if (!resp1.ok) throw new Error(data1.error || '文件导入失败');
+      totalInserted += data1.summary.inserted;
+      totalUpdated += data1.summary.updated;
+      totalFailed += data1.summary.failed;
+      data1.results.filter(function(r){ return !r.ok; }).forEach(function(r){
+        failures.push((r.name || '?') + ': ' + r.reason);
+      });
+    }
+    if (strings) {
+      var data2 = await apiFetch('/admin/accounts/import/strings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: strings, role: role }),
+      });
+      totalInserted += data2.summary.inserted;
+      totalUpdated += data2.summary.updated;
+      totalFailed += data2.summary.failed;
+      data2.results.filter(function(r){ return !r.ok; }).forEach(function(r){
+        failures.push('StringSession: ' + r.reason);
+      });
+    }
+
+    var msg = '新增 ' + totalInserted + '，更新 ' + totalUpdated + '，失败 ' + totalFailed;
+    showToast(msg, totalFailed ? 'err' : 'ok');
+    if (failures.length) {
+      console.warn('[Import] 失败明细:', failures);
+    }
+    closeModal('importModal');
+    setTimeout(function(){ location.reload(); }, 900);
+  } catch(e) {
+    showToast(e.message, 'err');
+    btn.disabled = false; btn.textContent = '开始导入';
+  }
+}
+
+function closeModal(id) {
+  document.getElementById(id).classList.remove('show');
+}
+
+async function submitEdit() {
+  var id  = document.getElementById('edit-id').value;
+  var btn = document.getElementById('edit-submit');
+  btn.disabled = true; btn.textContent = '保存中...';
+  try {
+    await apiFetch('/admin/accounts/' + id, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        account_name:            document.getElementById('edit-name').value,
+        status:                  document.getElementById('edit-status').value,
+        send_delay_ms:           document.getElementById('edit-delay').value,
+        role:                    document.getElementById('edit-role').value,
+      })
+    });
+    showToast('保存成功', 'ok');
+    setTimeout(() => location.reload(), 800);
+  } catch(e) {
+    showToast(e.message, 'err');
+    btn.disabled = false; btn.textContent = '保存';
+  }
+}
+
+async function deleteAccount(id, phone) {
+  if (!confirm('确认删除账号「' + phone + '」？\n旧 session 账号会同时删除 telegram/ 目录里的 .session 和 .json 文件。')) return;
+  try {
+    var result = await apiFetch('/admin/accounts/' + id, { method: 'DELETE' });
+    showToast('删除成功，已删除文件 ' + (result.deletedFiles || 0) + ' 个', 'ok');
+    setTimeout(() => location.reload(), 800);
+  } catch(e) { showToast(e.message, 'err'); }
+}
+
+document.querySelectorAll('.modal-mask').forEach(function(m) {
+  m.addEventListener('click', function(e) {
+    if (e.target === m) m.classList.remove('show');
+  });
+});
+</script>
+</body>
+</html>

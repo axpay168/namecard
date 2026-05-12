@@ -1,0 +1,124 @@
+<%- include('partials/head', { title: '任务记录' }) %>
+<body>
+<div class="app">
+  <%- include('partials/sidebar', { active: 'tasks', admin }) %>
+  <div class="main">
+    <div class="topbar">
+      <h2>任务记录</h2>
+      <div class="actions">
+        <button class="btn btn-secondary btn-sm" onclick="location.reload()">刷新</button>
+      </div>
+    </div>
+    <div class="page-body">
+
+      <!-- 概览卡片 -->
+      <div class="stats-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-bottom:20px">
+        <div class="card"><div class="card-body">
+          <div class="text-muted text-small">号码缓存总数</div>
+          <div style="font-size:28px;font-weight:600"><%= cacheSummary.total %></div>
+          <div class="text-small" style="color:#15803d">已解析 <%= cacheSummary.resolved %></div>
+          <div class="text-small" style="color:#b91c1c">未解析 <%= cacheSummary.unresolved %></div>
+        </div></div>
+        <% daily.forEach(function(d) { %>
+        <div class="card"><div class="card-body">
+          <div class="text-muted text-small"><%= d.day %></div>
+          <div style="font-size:18px;font-weight:600"><%= d.tasks %> 个任务</div>
+          <div class="text-small" style="color:#15803d">成功 <%= d.success %></div>
+          <div class="text-small" style="color:#b91c1c">失败 <%= d.fail %></div>
+        </div></div>
+        <% }) %>
+      </div>
+
+      <!-- 任务表格 -->
+      <div class="card">
+        <div class="card-body" style="padding:0">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>来源</th>
+                  <th>群组</th>
+                  <th>请求人</th>
+                  <th>号码数</th>
+                  <th>成功</th>
+                  <th>失败</th>
+                  <th>状态</th>
+                  <th>开始时间</th>
+                  <th>完成时间</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <% if (tasks.length === 0) { %>
+                  <tr class="empty-row"><td colspan="11">暂无任务记录</td></tr>
+                <% } %>
+                <% tasks.forEach(function(t) {
+                     var srcLabel = t.source === 'bot' ? 'Bot'
+                                  : t.source === 'protocol' ? '协议号'
+                                  : t.source === 'mixed' ? '混合'
+                                  : t.source === 'mtproto' ? 'MTProto'
+                                  : t.source;
+                     var stBadge = t.status === 'done' ? 'badge-on'
+                                 : t.status === 'running' ? 'badge-warn'
+                                 : t.status === 'cancelled' ? 'badge-off'
+                                 : 'badge-err';
+                     var successPct = t.total_numbers > 0 ? Math.round((t.success_count || 0) / t.total_numbers * 100) : 0;
+                     var rateColor = successPct >= 70 ? '#15803d' : successPct >= 30 ? '#b45309' : '#b91c1c';
+                %>
+                  <tr>
+                    <td>#<%= t.id %></td>
+                    <td><span class="badge badge-info"><%= srcLabel %></span></td>
+                    <td class="mono text-small"><%= t.chat_title || t.chat_id || '-' %></td>
+                    <td class="mono text-small"><%= t.requested_by || '-' %></td>
+                    <td><strong><%= t.total_numbers %></strong></td>
+                    <td style="color:#15803d"><%= t.success_count %></td>
+                    <td style="color:#b91c1c"><%= t.fail_count %></td>
+                    <td>
+                      <span class="badge <%= stBadge %>"><%= t.status %></span>
+                      <% if (t.total_numbers > 0) { %>
+                        <div class="text-small" style="color:<%= rateColor %>"><%= successPct %>%</div>
+                      <% } %>
+                    </td>
+                    <td class="text-muted text-small"><%= t.created_at %></td>
+                    <td class="text-muted text-small"><%= t.finished_at || '-' %></td>
+                    <td>
+                      <a class="btn btn-secondary btn-xs" href="/admin/tasks/<%= t.id %>">详情</a>
+                      <% if (t.status === 'running') { %>
+                        <button class="btn btn-danger btn-xs" onclick="cancelTask(<%= t.id %>, this)">取消</button>
+                      <% } %>
+                    </td>
+                  </tr>
+                <% }) %>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<%- include('partials/toast') %>
+<script>
+async function cancelTask(id, btn) {
+  if (!confirm('确认取消任务 #' + id + '？')) return;
+  var oldText = btn ? btn.textContent : '';
+  try {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '取消中...';
+    }
+    await apiFetch('/admin/tasks/' + id + '/cancel', { method: 'POST' });
+    showToast('任务已取消', 'ok');
+    setTimeout(function() { location.reload(); }, 600);
+  } catch(e) {
+    showToast(e.message, 'err');
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = oldText || '取消';
+    }
+  }
+}
+</script>
+</body>
+</html>

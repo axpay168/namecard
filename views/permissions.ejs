@@ -1,0 +1,403 @@
+<%- include('partials/head', { title: '使用权限' }) %>
+<body>
+<div class="app">
+  <%- include('partials/sidebar', { active: 'permissions', admin }) %>
+  <div class="main">
+    <div class="topbar">
+      <h2>使用权限</h2>
+    </div>
+    <div class="page-body">
+      <div class="card" style="background:#eff6ff;border-color:#bfdbfe;margin-bottom:14px">
+        <div class="card-body" style="padding:10px 14px;color:#1e40af;font-size:13px;line-height:1.6">
+          💡 群组授权和账号池管理已迁移到独立的 <a href="/admin/groups">群组管理</a> 页面。本页只管理私聊白名单。
+        </div>
+      </div>
+      <div class="tabs">
+        <button class="tab-btn active" onclick="switchTab('private', this)">🔒 私聊使用</button>
+      </div>
+
+      <!-- Tab: 私聊白名单 -->
+      <div class="tab-pane active" id="tab-private">
+        <% if (!privateChatEnabled) { %>
+          <div class="card" style="background:#fee2e2;border-color:#fecaca;margin-bottom:14px">
+            <div class="card-body" style="padding:12px 16px;color:#991b1b;font-size:13px;line-height:1.7">
+              <strong>⚠️ 私聊使用已全局关闭</strong> — 即使白名单内的用户也无法私聊触发名片发送。
+              如需开启，请在服务器 <code>.env</code> 添加 <code>ALLOW_PRIVATE_CHAT=1</code> 并重启服务。
+            </div>
+          </div>
+        <% } %>
+        <div class="card">
+          <div class="card-header">
+            <h3>私聊白名单</h3>
+            <button class="btn btn-primary btn-sm" onclick="openModal('wlModal')">＋ 添加用户</button>
+          </div>
+          <div class="card-body" style="padding:0">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Telegram 用户 ID</th>
+                    <th>备注</th>
+                    <th>添加时间</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="wl-tbody">
+                  <% if (whitelistUsers.length === 0) { %>
+                    <tr class="empty-row"><td colspan="5">白名单为空，添加用户后才可私聊使用</td></tr>
+                  <% } %>
+                  <% whitelistUsers.forEach(function(u) { %>
+                    <tr id="wl-<%= u.id %>">
+                      <td><%= u.id %></td>
+                      <td class="mono"><%= u.telegram_user_id %></td>
+                      <td><%= u.remark || '<span class="text-muted">-</span>' %></td>
+                      <td class="text-muted text-small"><%= u.created_at %></td>
+                      <td>
+                        <button class="btn btn-danger btn-xs"
+                          onclick="deleteWl(<%= u.id %>)">删除</button>
+                      </td>
+                    </tr>
+                  <% }) %>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab: 群组授权 -->
+      <div class="tab-pane" id="tab-group">
+        <div class="card">
+          <div class="card-header">
+            <h3>授权群组</h3>
+            <button class="btn btn-primary btn-sm" onclick="openModal('grpModal')">＋ 添加群组</button>
+          </div>
+          <div class="card-body" style="padding:0">
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>群组 ID</th>
+                    <th>群组名称</th>
+                    <th>账号池</th>
+                    <th>状态</th>
+                    <th>备注</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="grp-tbody">
+                  <% if (groups.length === 0) { %>
+                    <tr class="empty-row"><td colspan="7">暂无授权群组</td></tr>
+                  <% } %>
+                  <% groups.forEach(function(g) { %>
+                    <tr id="grp-<%= g.id %>">
+                      <td><%= g.id %></td>
+                      <td class="mono"><%= g.group_id %></td>
+                      <td><%= g.group_name || '<span class="text-muted">-</span>' %></td>
+                      <td>
+                        <% if (g._pool && g._pool.length > 0) { %>
+                          <span class="badge badge-info">已绑定 <%= g._pool.length %> 个号</span>
+                        <% } else { %>
+                          <span class="badge badge-off">全部账号</span>
+                        <% } %>
+                      </td>
+                      <td>
+                        <span class="badge <%= g.enabled ? 'badge-on' : 'badge-off' %>">
+                          <%= g.enabled ? '启用' : '禁用' %>
+                        </span>
+                      </td>
+                      <td class="text-small text-muted"><%= g.note || '-' %></td>
+                      <td>
+                        <div class="actions">
+                          <button class="btn btn-warning btn-xs"
+                            onclick='openEditGrp(<%- JSON.stringify(g) %>)'>编辑</button>
+                          <% if (g._pool && g._pool.length > 0 && g.invite_link) { %>
+                            <button class="btn btn-primary btn-xs"
+                              onclick="poolJoin(<%= g.id %>, <%= g._pool.length %>)">池加入</button>
+                            <button class="btn btn-secondary btn-xs"
+                              onclick="poolLeave(<%= g.id %>, <%= g._pool.length %>)">池退出</button>
+                          <% } else if (g._pool && g._pool.length > 0) { %>
+                            <span class="text-muted text-small" title="缺少邀请链接">需填邀请链接</span>
+                          <% } %>
+                          <button class="btn btn-danger btn-xs"
+                            onclick="deleteGrp(<%= g.id %>)">删除</button>
+                        </div>
+                      </td>
+                    </tr>
+                  <% }) %>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 添加白名单 Modal -->
+<div class="modal-mask" id="wlModal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3>添加白名单用户</h3>
+      <button class="modal-close" onclick="closeModal('wlModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label class="form-label">Telegram 用户 ID <span style="color:#ef4444">*</span></label>
+        <input type="text" id="wl-uid" class="form-control" placeholder="如：123456789">
+        <p style="font-size:12px;color:#94a3b8;margin-top:5px">
+          用户可在 @userinfobot 或 @GetIDsBot 查询自己的 ID
+        </p>
+      </div>
+      <div class="form-group">
+        <label class="form-label">备注（可选）</label>
+        <input type="text" id="wl-remark" class="form-control" placeholder="备注信息">
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('wlModal')">取消</button>
+      <button class="btn btn-primary" id="wl-submit" onclick="submitWl()">添加</button>
+    </div>
+  </div>
+</div>
+
+<!-- 添加群组 Modal -->
+<div class="modal-mask" id="grpModal">
+  <div class="modal-box">
+    <div class="modal-head">
+      <h3>添加授权群组</h3>
+      <button class="modal-close" onclick="closeModal('grpModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <div class="form-group">
+        <label class="form-label">群组 ID <span style="color:#ef4444">*</span></label>
+        <input type="text" id="grp-id" class="form-control" placeholder="如：-1001234567890">
+        <p style="font-size:12px;color:#94a3b8;margin-top:5px">
+          群组 ID 通常是负数，可将 @GetIDsBot 拉入群获取
+        </p>
+      </div>
+      <div class="form-group">
+        <label class="form-label">群组名称备注（可选）</label>
+        <input type="text" id="grp-name" class="form-control" placeholder="群组名称">
+      </div>
+      <div class="form-group">
+        <label class="form-label">状态</label>
+        <select id="grp-enabled" class="form-control">
+          <option value="1">启用</option>
+          <option value="0">禁用</option>
+        </select>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('grpModal')">取消</button>
+      <button class="btn btn-primary" id="grp-submit" onclick="submitGrp()">添加</button>
+    </div>
+  </div>
+</div>
+
+<!-- 编辑群组 Modal -->
+<div class="modal-mask" id="editGrpModal">
+  <div class="modal-box" style="max-width:600px">
+    <div class="modal-head">
+      <h3>编辑群组</h3>
+      <button class="modal-close" onclick="closeModal('editGrpModal')">✕</button>
+    </div>
+    <div class="modal-body">
+      <input type="hidden" id="egrp-id">
+      <div class="form-group">
+        <label class="form-label">群组名称</label>
+        <input type="text" id="egrp-name" class="form-control">
+      </div>
+      <div class="form-group">
+        <label class="form-label">状态</label>
+        <select id="egrp-enabled" class="form-control">
+          <option value="1">启用</option>
+          <option value="0">禁用</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">备注</label>
+        <input type="text" id="egrp-note" class="form-control" placeholder="可选">
+      </div>
+      <div class="form-group">
+        <label class="form-label">群组邀请链接 / @username</label>
+        <input type="text" id="egrp-invite" class="form-control" placeholder="https://t.me/+xxxx 或 @public_group">
+        <p style="font-size:12px;color:#94a3b8;margin-top:4px">
+          填写后可以一键让账号池成员加入此群。
+        </p>
+      </div>
+      <div class="form-group">
+        <label class="form-label">账号池（不勾选 = 用全部账号）</label>
+        <div style="font-size:12px;color:#94a3b8;margin-bottom:6px">
+          为该群组分配专属账号，避免不同群同时跑任务时账号被争抢。
+          <a href="#" onclick="toggleAllPool(true);return false">全选</a> /
+          <a href="#" onclick="toggleAllPool(false);return false">全不选</a>
+        </div>
+        <div id="egrp-pool" style="border:1px solid #e2e8f0;border-radius:6px;padding:10px;max-height:240px;overflow-y:auto;background:#fafbfc">
+          <% accounts.forEach(function(a) {
+               var roleLabel = a.role === 'resolver' ? '解析号' : a.role === 'sender' ? '发卡号' : '通用';
+          %>
+            <label style="display:flex;align-items:center;gap:8px;padding:5px 4px;cursor:pointer;font-size:13px">
+              <input type="checkbox" class="pool-acc" value="<%= a.id %>">
+              <span class="mono"><%= a.phone_number %></span>
+              <span class="text-muted text-small"><%= a.account_name %></span>
+              <span class="badge badge-info" style="margin-left:auto"><%= roleLabel %></span>
+            </label>
+          <% }) %>
+          <% if (accounts.length === 0) { %>
+            <div class="text-muted text-small">暂无可用账号</div>
+          <% } %>
+        </div>
+      </div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-secondary" onclick="closeModal('editGrpModal')">取消</button>
+      <button class="btn btn-primary" id="egrp-submit" onclick="submitEditGrp()">保存</button>
+    </div>
+  </div>
+</div>
+
+<%- include('partials/toast') %>
+<script>
+function switchTab(name, el) {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+  el.classList.add('active');
+  document.getElementById('tab-' + name).classList.add('active');
+}
+
+function openModal(id) { document.getElementById(id).classList.add('show'); }
+function closeModal(id) { document.getElementById(id).classList.remove('show'); }
+
+// ── 白名单 ──
+async function submitWl() {
+  var btn = document.getElementById('wl-submit');
+  btn.disabled = true; btn.textContent = '添加中...';
+  try {
+    await apiFetch('/admin/permissions/whitelist', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        telegram_user_id: document.getElementById('wl-uid').value,
+        remark: document.getElementById('wl-remark').value,
+      })
+    });
+    showToast('添加成功', 'ok');
+    setTimeout(() => location.reload(), 800);
+  } catch(e) {
+    showToast(e.message, 'err');
+    btn.disabled = false; btn.textContent = '添加';
+  }
+}
+
+async function deleteWl(id) {
+  if (!confirm('确认从白名单删除该用户？')) return;
+  try {
+    await apiFetch('/admin/permissions/whitelist/' + id, { method: 'DELETE' });
+    showToast('已删除', 'ok');
+    var row = document.getElementById('wl-' + id);
+    if (row) row.remove();
+  } catch(e) { showToast(e.message, 'err'); }
+}
+
+// ── 群组 ──
+async function submitGrp() {
+  var btn = document.getElementById('grp-submit');
+  btn.disabled = true; btn.textContent = '添加中...';
+  try {
+    await apiFetch('/admin/permissions/groups', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        group_id:   document.getElementById('grp-id').value,
+        group_name: document.getElementById('grp-name').value,
+        enabled:    document.getElementById('grp-enabled').value,
+      })
+    });
+    showToast('添加成功', 'ok');
+    setTimeout(() => location.reload(), 800);
+  } catch(e) {
+    showToast(e.message, 'err');
+    btn.disabled = false; btn.textContent = '添加';
+  }
+}
+
+function openEditGrp(g) {
+  document.getElementById('egrp-id').value = g.id;
+  document.getElementById('egrp-name').value = g.group_name || '';
+  document.getElementById('egrp-enabled').value = String(g.enabled);
+  document.getElementById('egrp-note').value = g.note || '';
+  document.getElementById('egrp-invite').value = g.invite_link || '';
+  var pool = g._pool || [];
+  document.querySelectorAll('.pool-acc').forEach(function(c) {
+    c.checked = pool.indexOf(parseInt(c.value)) !== -1;
+  });
+  openModal('editGrpModal');
+}
+
+async function poolJoin(id, count) {
+  if (!confirm('让账号池中的 ' + count + ' 个账号加入此群组？')) return;
+  try {
+    var result = await apiFetch('/admin/permissions/groups/' + id + '/pool-join', { method: 'POST' });
+    showToast('加入完成：成功 ' + (result.success || 0) + '，失败 ' + (result.failed || 0), result.failed ? 'err' : 'ok');
+  } catch(e) { showToast(e.message, 'err'); }
+}
+
+async function poolLeave(id, count) {
+  if (!confirm('让账号池中的 ' + count + ' 个账号退出此群组？')) return;
+  try {
+    var result = await apiFetch('/admin/permissions/groups/' + id + '/pool-leave', { method: 'POST' });
+    showToast('退出完成：成功 ' + (result.success || 0) + '，失败 ' + (result.failed || 0), result.failed ? 'err' : 'ok');
+  } catch(e) { showToast(e.message, 'err'); }
+}
+
+function toggleAllPool(check) {
+  document.querySelectorAll('.pool-acc').forEach(function(c) { c.checked = check; });
+}
+
+async function submitEditGrp() {
+  var id = document.getElementById('egrp-id').value;
+  var btn = document.getElementById('egrp-submit');
+  btn.disabled = true; btn.textContent = '保存中...';
+  var pool = Array.from(document.querySelectorAll('.pool-acc:checked')).map(c => parseInt(c.value));
+  try {
+    await apiFetch('/admin/permissions/groups/' + id, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        group_name: document.getElementById('egrp-name').value,
+        enabled:    document.getElementById('egrp-enabled').value,
+        note:       document.getElementById('egrp-note').value,
+        invite_link: document.getElementById('egrp-invite').value,
+        account_pool: pool,
+      })
+    });
+    showToast('保存成功', 'ok');
+    setTimeout(() => location.reload(), 800);
+  } catch(e) {
+    showToast(e.message, 'err');
+    btn.disabled = false; btn.textContent = '保存';
+  }
+}
+
+async function deleteGrp(id) {
+  if (!confirm('确认删除该授权群组？')) return;
+  try {
+    await apiFetch('/admin/permissions/groups/' + id, { method: 'DELETE' });
+    showToast('已删除', 'ok');
+    var row = document.getElementById('grp-' + id);
+    if (row) row.remove();
+  } catch(e) { showToast(e.message, 'err'); }
+}
+
+document.querySelectorAll('.modal-mask').forEach(function(m) {
+  m.addEventListener('click', function(e) {
+    if (e.target === m) m.classList.remove('show');
+  });
+});
+</script>
+</body>
+</html>

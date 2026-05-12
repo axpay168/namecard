@@ -1,0 +1,108 @@
+<%- include('partials/head', { title: '任务详情 #' + task.id }) %>
+<body>
+<div class="app">
+  <%- include('partials/sidebar', { active: 'tasks', admin }) %>
+  <div class="main">
+    <div class="topbar">
+      <h2>任务 #<%= task.id %> 详情</h2>
+      <div class="actions">
+        <% if (task.status === 'running') { %>
+          <button class="btn btn-danger btn-sm" onclick="cancelTask(<%= task.id %>, this)">取消任务</button>
+        <% } %>
+        <a class="btn btn-secondary btn-sm" href="/admin/tasks">返回列表</a>
+      </div>
+    </div>
+    <div class="page-body">
+      <div class="card" style="margin-bottom:20px">
+        <div class="card-body">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px">
+            <div><div class="text-muted text-small">来源</div><strong><%= task.source %></strong></div>
+            <div><div class="text-muted text-small">群组/聊天</div><strong class="mono"><%= task.chat_title || task.chat_id || '-' %></strong></div>
+            <div><div class="text-muted text-small">请求人</div><strong class="mono"><%= task.requested_by || '-' %></strong></div>
+            <div><div class="text-muted text-small">总号码数</div><strong><%= task.total_numbers %></strong></div>
+            <div><div class="text-muted text-small">成功</div><strong style="color:#15803d"><%= task.success_count %></strong></div>
+            <div><div class="text-muted text-small">失败</div><strong style="color:#b91c1c"><%= task.fail_count %></strong></div>
+            <div><div class="text-muted text-small">跳过</div><strong><%= task.skipped_count %></strong></div>
+            <div><div class="text-muted text-small">状态</div><strong><%= task.status %></strong></div>
+            <div><div class="text-muted text-small">开始</div><span class="text-small"><%= task.created_at %></span></div>
+            <div><div class="text-muted text-small">完成</div><span class="text-small"><%= task.finished_at || '-' %></span></div>
+          </div>
+          <% if (task.note) { %>
+            <div style="margin-top:12px;padding:8px 12px;background:#f1f5f9;border-radius:6px;font-size:13px"><%= task.note %></div>
+          <% } %>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-body" style="padding:0">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>手机号</th>
+                  <th>状态</th>
+                  <th>使用账号</th>
+                  <th>解析到 user_id</th>
+                  <th>失败原因</th>
+                  <th>发送时间</th>
+                </tr>
+              </thead>
+              <tbody>
+                <% if (items.length === 0) { %>
+                  <tr class="empty-row"><td colspan="7">无明细</td></tr>
+                <% } %>
+                <% items.forEach(function(it, idx) {
+                     var stBadge = it.status === 'success' ? 'badge-on'
+                                 : it.status === 'failed'  ? 'badge-err'
+                                 : it.status === 'skipped' ? 'badge-warn'
+                                 : 'badge-off';
+                %>
+                  <tr>
+                    <td><%= idx + 1 %></td>
+                    <td class="mono"><%= it.phone %></td>
+                    <td><span class="badge <%= stBadge %>"><%= it.status %></span></td>
+                    <td class="text-small">
+                      <% if (it.sender_type === 'bot') { %>
+                        <%= it.sender_name || ('Bot #' + it.sender_id) %>
+                      <% } else { %>
+                        <%= it.sender_name || it.account_phone || it.account_id || '-' %>
+                      <% } %>
+                    </td>
+                    <td class="mono text-small"><%= it.user_id || '-' %></td>
+                    <td class="text-small text-muted" style="max-width:240px;word-break:break-all"><%= it.error_reason || '-' %></td>
+                    <td class="text-muted text-small"><%= it.sent_at || '-' %></td>
+                  </tr>
+                <% }) %>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+<%- include('partials/toast') %>
+<script>
+async function cancelTask(id, btn) {
+  if (!confirm('确认取消任务 #' + id + '？')) return;
+  var oldText = btn ? btn.textContent : '';
+  try {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = '取消中...';
+    }
+    await apiFetch('/admin/tasks/' + id + '/cancel', { method: 'POST' });
+    showToast('任务已取消', 'ok');
+    setTimeout(function() { location.reload(); }, 600);
+  } catch(e) {
+    showToast(e.message, 'err');
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = oldText || '取消任务';
+    }
+  }
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+<%- include('partials/head', { title: '登录' }) %>
+<body>
+<div class="login-wrap">
+  <div class="login-card">
+    <div class="login-logo">
+      <div style="font-size:42px">🤖</div>
+      <h1>TG Bot 管理后台</h1>
+      <p>请登录以继续</p>
+    </div>
+    <% if (error) { %>
+      <div class="alert alert-error"><%= error %></div>
+    <% } %>
+    <form method="POST" action="/admin/login">
+      <div class="form-group">
+        <label class="form-label">用户名</label>
+        <input type="text" name="username" class="form-control" placeholder="请输入用户名" autofocus required>
+      </div>
+      <div class="form-group">
+        <label class="form-label">密码</label>
+        <input type="password" name="password" class="form-control" placeholder="请输入密码" required>
+      </div>
+      <button type="submit" class="btn btn-primary" style="width:100%;justify-content:center;padding:11px;">
+        登录
+      </button>
+    </form>
+  </div>
+</div>
+</body>
+</html>

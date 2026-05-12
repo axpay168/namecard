@@ -1,0 +1,49 @@
+# 機密與本機環境（範例外）
+.env
+.env.*
+!.env.example
+
+# 依賴
+node_modules/
+
+# 執行時資料與協議號目錄
+/data/
+/telegram/
+/异常/
+
+# SQLite 與 WAL（若出現在專案根或其他路徑）
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# 工具／IDE
+.claude/
+.cursor/
+.idea/
+.vscode/
+*.swp
+*~
+
+# 日誌與暫存
+*.log
+logs/
+tmp/
+temp/
+.cache/
+
+# 建置產物
+dist/
+build/
+out/
+.next/
+
+# 壓縮與備份
+*.zip
+*.tar.gz
+*.tgz
+
+# 系統檔
+.DS_Store
+Thumbs.db

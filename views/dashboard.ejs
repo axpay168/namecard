@@ -1,0 +1,99 @@
+<%- include('partials/head', { title: '控制台' }) %>
+<body>
+<div class="app">
+  <%- include('partials/sidebar', { active: 'dashboard', admin }) %>
+  <div class="main">
+    <div class="topbar">
+      <h2>控制台</h2>
+      <span class="topbar-right">欢迎回来，<strong><%= admin %></strong></span>
+    </div>
+    <div class="page-body">
+
+      <!-- 账号健康概览 -->
+      <h3 style="font-size:15px;margin-bottom:12px;color:#475569">账号概览</h3>
+      <div class="stats-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px;margin-bottom:24px">
+        <div class="stat-card">
+          <div class="val"><%= stats.accountCount %></div>
+          <div class="lbl">全部协议号</div>
+        </div>
+        <div class="stat-card">
+          <div class="val" style="color:#10b981"><%= stats.activeAccountCount %></div>
+          <div class="lbl">启用中</div>
+        </div>
+        <div class="stat-card">
+          <div class="val" style="color:#15803d"><%= stats.healthyAccountCount %></div>
+          <div class="lbl">健康可用</div>
+        </div>
+        <div class="stat-card">
+          <div class="val" style="color:#b45309"><%= stats.restrictedAccountCount %></div>
+          <div class="lbl">被限制</div>
+        </div>
+        <div class="stat-card">
+          <div class="val" style="color:#b91c1c"><%= stats.bannedAccountCount %></div>
+          <div class="lbl">封号/失效</div>
+        </div>
+      </div>
+
+      <!-- 数据概览 -->
+      <h3 style="font-size:15px;margin-bottom:12px;color:#475569">数据概览</h3>
+      <div class="stats-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px;margin-bottom:24px">
+        <div class="stat-card">
+          <div class="val"><%= stats.taskCount %></div>
+          <div class="lbl">累计任务数</div>
+        </div>
+        <div class="stat-card">
+          <div class="val" style="color:#1d4ed8"><%= stats.cacheSummary.total %></div>
+          <div class="lbl">号码缓存</div>
+        </div>
+        <div class="stat-card">
+          <div class="val" style="color:#15803d"><%= stats.cacheSummary.resolved %></div>
+          <div class="lbl">已解析</div>
+        </div>
+        <div class="stat-card">
+          <div class="val" style="color:#b91c1c"><%= stats.cacheSummary.unresolved %></div>
+          <div class="lbl">未解析</div>
+        </div>
+        <div class="stat-card">
+          <div class="val"><%= stats.userCount %></div>
+          <div class="lbl">使用者总数</div>
+        </div>
+        <div class="stat-card">
+          <div class="val"><%= stats.whitelistCount %></div>
+          <div class="lbl">私聊白名单</div>
+        </div>
+        <div class="stat-card">
+          <div class="val"><%= stats.groupCount %></div>
+          <div class="lbl">授权群组</div>
+        </div>
+      </div>
+
+      <!-- 快速导航 -->
+      <div class="card" style="margin-bottom:20px">
+        <div class="card-header"><h3>快速导航</h3></div>
+        <div class="card-body" style="display:flex;gap:12px;flex-wrap:wrap">
+          <a href="/admin/accounts" class="btn btn-primary">📱 账号管理</a>
+          <a href="/admin/tasks" class="btn btn-primary">📋 任务记录</a>
+          <a href="/admin/users" class="btn btn-secondary">👥 使用者管理</a>
+          <a href="/admin/permissions" class="btn btn-secondary">🔐 使用权限</a>
+        </div>
+      </div>
+
+      <!-- 使用流程 -->
+      <div class="card">
+        <div class="card-header"><h3>📋 使用流程</h3></div>
+        <div class="card-body" style="line-height:1.9;color:#475569">
+          <p><strong>1. 添加账号</strong>：账号管理 → 「批量导入 Session」上传 <code>.session</code> 文件，或「正常登入 Telegram」用手机号登录。</p>
+          <p><strong>2. 配置角色</strong>：把信誉好的老号设为<span class="badge badge-info">解析号</span>，发卡用消耗号设为<span class="badge badge-warn">发卡号</span>。</p>
+          <p><strong>3. 健康检测</strong>：「测试运行」对所有账号跑三层检测（存活 / 基线能力 / 实战成功率）。</p>
+          <p><strong>4. 授权使用</strong>：使用权限 → 添加 Telegram 用户 ID（私聊）或群组 ID（群发）。</p>
+          <p><strong>5. 发送名片</strong>：用户在已授权聊天发送 <code>card\n+86138...\n+86139...</code>，系统自动用 resolver 池预解析、sender 池发卡。</p>
+          <p style="color:#94a3b8;font-size:12px;margin-top:12px">
+            ⚡ 软件机制：缓存命中的号码直接复用 user_id 跳过解析；失败号码自动进入回扫队列（每日 03:00 + 任务结束后重试）。
+          </p>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+</body>
+</html>
