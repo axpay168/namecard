@@ -3,7 +3,8 @@ const path = require('path');
 const fs = require('fs');
 const Database = require('better-sqlite3');
 const db = require('./db');
-const { telethonToStringSession } = require('./account-manager');
+const { normalizeImportRole } = require('./account-role');
+const { telethonToStringSession } = require('./telethon-session');
 
 const SESSION_DIR = path.resolve(process.env.SESSION_DIR || './telegram');
 const DEFAULT_API_ID = parseInt(process.env.TELEGRAM_API_ID || '2040', 10);
@@ -83,6 +84,7 @@ function saveJsonSidecar(sessionFilePath, meta) {
 
 // Insert account into DB; return {action, accountId}
 function upsertAccount({ sessionFile, sessionString, sessionType, phone, accountName, appId, appHash, dcId, role }) {
+  const { role: effectiveRole, roleAuto } = normalizeImportRole(role);
   const existingByFile = sessionFile
     ? db.prepare('SELECT id FROM accounts WHERE session_file = ?').get(sessionFile)
     : null;
@@ -102,15 +104,16 @@ function upsertAccount({ sessionFile, sessionString, sessionType, phone, account
         app_hash       = COALESCE(?, app_hash),
         dc_id          = COALESCE(?, dc_id),
         role           = COALESCE(?, role),
+        role_auto      = COALESCE(?, role_auto),
         updated_at     = CURRENT_TIMESTAMP
       WHERE id = ?
-    `).run(sessionString, sessionType, phone, accountName, appId, appHash, dcId, role || null, existing.id);
+    `).run(sessionString, sessionType, phone, accountName, appId, appHash, dcId, effectiveRole, roleAuto, existing.id);
     return { action: 'updated', accountId: existing.id };
   }
 
   const result = db.prepare(`
-    INSERT INTO accounts (session_file, session_string, session_type, phone_number, account_name, app_id, app_hash, dc_id, role, status, health_status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'unknown')
+    INSERT INTO accounts (session_file, session_string, session_type, phone_number, account_name, app_id, app_hash, dc_id, role, role_auto, status, health_status)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'unknown')
   `).run(
     sessionFile,
     sessionString,
@@ -120,7 +123,8 @@ function upsertAccount({ sessionFile, sessionString, sessionType, phone, account
     appId,
     appHash,
     dcId,
-    role || 'both'
+    effectiveRole,
+    roleAuto
   );
   return { action: 'inserted', accountId: result.lastInsertRowid };
 }
@@ -159,7 +163,7 @@ function importTelethonFile(originalName, buffer, options = {}) {
       appId: meta.app_id,
       appHash: meta.app_hash,
       dcId: parsed.dcId,
-      role: options.role || 'both',
+      role: options.role || 'auto',
     });
     return { ok: true, name: originalName, ...result, phone, dcId: parsed.dcId };
   } catch (err) {
@@ -206,7 +210,7 @@ function importStringSessionLine(line, options = {}) {
     appId: options.appId || DEFAULT_API_ID,
     appHash: options.appHash || DEFAULT_API_HASH,
     dcId: parsed.dcId,
-    role: options.role || 'both',
+    role: options.role || 'auto',
   });
   return { ok: true, ...result, phone, dcId: parsed.dcId };
 }

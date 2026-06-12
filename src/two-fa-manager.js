@@ -2,7 +2,7 @@
 const { TelegramClient } = require('telegram');
 const { StringSession } = require('telegram/sessions');
 const db = require('./db');
-const { telethonToStringSession } = require('./account-manager');
+const { telethonToStringSession } = require('./telethon-session');
 
 const TELEGRAM_USE_WSS = String(process.env.TELEGRAM_USE_WSS || '1') !== '0';
 

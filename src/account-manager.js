@@ -6,19 +6,161 @@ const { TelegramClient, Api } = require('telegram');
 const { StringSession } = require('telegram/sessions');
 const db = require('./db');
 const stats = require('./account-stats');
+const businessLog = require('./business-logger');
+const settings = require('./settings');
+const quota = require('./account-quota');
+const protocolHealth = require('./protocol-account-health');
+const protocolRotation = require('./protocol-rotation');
+const runtimeMetrics = require('./runtime-metrics');
+const { BoundedMap, BoundedSet } = require('./bounded-store');
+let phoneResolverModule = null;
+function getPhoneResolver() {
+  if (!phoneResolverModule) phoneResolverModule = require('./phone-resolver');
+  return phoneResolverModule;
+}
+
+const contactErrors = require('./contact-acquisition-errors');
+
+/** dev：send path 寫 cache；需 ENABLE_SEND_PATH_CACHE_WRITE=1，本預開發預設不寫 */
+const SEND_PATH_CACHE_WRITE_ENABLED = process.env.ENABLE_SEND_PATH_CACHE_WRITE === '1';
+
+function recordPhoneResolutionFromSendPath(phoneNumber, user, context = {}) {
+  const phone = normalizePhoneNumber(phoneNumber);
+  const userId = extractTelegramUserId(user);
+  if (!phone || !userId) return { written: false, reason: 'INVALID_PHONE_OR_USER_ID' };
+
+  const accountId = context.accountId || context.resolvedByAccountId || null;
+  const payload = {
+    phone,
+    userId,
+    accessHash: user && user.accessHash != null ? String(user.accessHash) : null,
+    firstName: user && user.firstName ? user.firstName : null,
+    lastName: user && user.lastName ? user.lastName : null,
+    username: user && user.username ? user.username : null,
+    accountId,
+    source: 'send_path',
+  };
+
+  if (!SEND_PATH_CACHE_WRITE_ENABLED) {
+    return { written: false, reason: 'WRITE_DISABLED_DEV_FLAG', preview: payload };
+  }
+
+  try {
+    db.prepare(`
+      INSERT INTO phone_resolution_cache
+        (phone, user_id, access_hash, first_name, last_name, username, resolved_by_account_id, status, resolved_at, last_attempt_at, last_verified_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'resolved', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+      ON CONFLICT(phone) DO UPDATE SET
+        user_id = excluded.user_id,
+        access_hash = excluded.access_hash,
+        first_name = excluded.first_name,
+        last_name = excluded.last_name,
+        username = excluded.username,
+        resolved_by_account_id = excluded.resolved_by_account_id,
+        status = 'resolved',
+        fail_count = 0,
+        last_error = NULL,
+        resolved_at = CURRENT_TIMESTAMP,
+        last_attempt_at = CURRENT_TIMESTAMP,
+        last_verified_at = CURRENT_TIMESTAMP
+    `).run(
+      payload.phone,
+      payload.userId,
+      payload.accessHash,
+      payload.firstName,
+      payload.lastName,
+      payload.username,
+      payload.accountId,
+    );
+    return { written: true, preview: payload };
+  } catch (err) {
+    return { written: false, reason: err.message, preview: payload };
+  }
+}
+
+function logContactAcquireAttempt(fields = {}) {
+  const safe = {
+    taskId: fields.taskId ?? null,
+    phone: fields.phone ?? null,
+    accountId: fields.accountId ?? null,
+    accountPhone: fields.accountPhone ?? null,
+    contactPathMode: fields.contactPathMode ?? 'unknown',
+    resolveStatus: fields.resolveStatus ?? null,
+    importStatus: fields.importStatus ?? null,
+    sendStatus: fields.sendStatus ?? null,
+    resolveAttempted: !!fields.resolveAttempted,
+    importAttempted: !!fields.importAttempted,
+    resolveErrorCode: fields.resolveErrorCode ?? null,
+    // 截断到 200 字以内；绝不打印 session / token / StringSession。
+    resolveErrorMessageShort: fields.resolveErrorMessageShort
+      ? String(fields.resolveErrorMessageShort).slice(0, 200)
+      : null,
+    importErrorCode: fields.importErrorCode ?? null,
+    hadResolvedUserId: !!fields.hadResolvedUserId,
+    hadImportedUserId: !!fields.hadImportedUserId,
+    finalAttemptReason: fields.finalAttemptReason ?? null,
+    // 本次失败是否应该限制该协议号；断连类不应限制。
+    shouldLimitAccount: fields.shouldLimitAccount == null ? null : !!fields.shouldLimitAccount,
+    limitSuppressedReason: fields.limitSuppressedReason ?? null,
+    contactAcquireAttempts: fields.contactAcquireAttempts ?? null,
+    sendEffectiveAttempts: fields.sendEffectiveAttempts ?? null,
+    ok: fields.ok == null ? null : !!fields.ok,
+  };
+  const line = `[ContactAcquire] ${JSON.stringify(safe)}`;
+  if (safe.ok) {
+    console.log(line);
+  } else {
+    console.warn(line);
+  }
+}
 
 const runningAccounts = new Map(); // id => TelegramClient
 const accountRuntimeStatus = new Map(); // id => runtime connection status
 const pollingTimers = new Map(); // id => interval timer
 const pollingTargets = new Map(); // id => input peers for whitelist dialogs
-const processedMessages = new Set();
-const contactCache = new Map(); // accountId:phone => imported Telegram user
-// 跨任务持久化：记录每个群组上次发到的账号位置，key = chatId（或 '__global'）
-const senderRotationCursor = new Map();
+const processedMessages = new BoundedSet({
+  maxSize: 10000,
+  ttlMs: 24 * 60 * 60 * 1000,
+});
+const contactCache = new BoundedMap({
+  maxSize: 4000,
+  ttlMs: 12 * 60 * 60 * 1000,
+}); // accountId:phone => imported Telegram user
+// 跨任务轮询游标已迁移至 protocol_rotation_cursors（protocol-rotation.js）
 
-const ACCOUNT_OPERATION_TIMEOUT_MS = 5000;
+// 批次 F：从 5000 → 15000。原 5 秒过激，Telegram MTProto 偶发 6-10 秒响应是正常情况（特别是 audit 批量
+// 并发或网络抖动时段）。短超时导致 21 个无 proxy 直连账号在两个 10 秒窗口内（2026-05-25 21:28 / 05-26 07:57）
+// 被批量打上 PEER_RESOLVE_TIMEOUT_5000MS → 进而被代码路径升级成 import_status=restricted（无到期）→ 永久停摆。
+// 与 audit 脚本的 12 秒 / RPC connectionRetries 设置对齐到 15 秒，给真实网络场景足够余量。
+// env `ACCOUNT_OPERATION_TIMEOUT_MS` 可临时调节（如再次出现批量超时再放宽到 20000）。
+const ACCOUNT_OPERATION_TIMEOUT_MS = Math.max(3000, parseInt(process.env.ACCOUNT_OPERATION_TIMEOUT_MS, 10) || 15000);
 const SEND_CONTACT_TIMEOUT_MS = 10000;
 const RETRY_SEND_CONTACT_TIMEOUT_MS = 15000;
+const DEFAULT_MAX_CONTACT_ACQUIRE_ATTEMPTS_PER_PHONE = 15;
+/** 同任务内：5 个不同协议号均 SENT_USER_ID_ZERO 且 resolvedUserId 一致时，提前判定 target payload 失败 */
+const TARGET_PAYLOAD_FAILURE_THRESHOLD = 5;
+// 方案B FLOOD 保护：payload-zero 后 reroute 到 import-active 账号的限制（import-active 池极小，约 7 个，
+// 不加限制会被打爆触发 FLOOD_WAIT）。仅做路由优先与日志/报表，不禁号、不改账号状态。
+const IMPORT_ACTIVE_REROUTE_TASK_LIMIT = Math.max(0, parseInt(process.env.IMPORT_ACTIVE_REROUTE_TASK_LIMIT, 10) || 10);      // A: 每任务最多 reroute 次数
+// 批次 D（D2）：默认 3 → 1，强制每 import-active 账号每任务最多承接 1 个号码 reroute。
+// 避免单账号（如 423）被一个任务里的多个号码集中使用造成 Telegram 风控（参见 #397 真相 2）。
+// env `IMPORT_ACTIVE_ACCOUNT_REROUTE_LIMIT` 仍可调（如池极小可暂时放宽）。
+const IMPORT_ACTIVE_ACCOUNT_REROUTE_LIMIT = Math.max(1, parseInt(process.env.IMPORT_ACTIVE_ACCOUNT_REROUTE_LIMIT, 10) || 1); // C: 每 import-active 账号每任务承接上限
+// 批次 E：动态阈值。当**真 active**（import_status='active'）池极小时放宽 per-account 承接上限，
+// 让仅有的 active 账号能救多个号码；池充裕时保持 D2 严格分散。仅作用于 reroute eligible filter。
+// 池规模 ≤ TINY 阈值（默认 1） → 上限 TINY_POOL（默认 5）
+// 池规模 ≤ SMALL 阈值（默认 2） → 上限 SMALL_POOL（默认 3）
+// 池规模 ≥ 3 → 默认上限 1（D2）
+const IMPORT_ACTIVE_ACCOUNT_REROUTE_LIMIT_TINY_POOL  = Math.max(1, parseInt(process.env.IMPORT_ACTIVE_ACCOUNT_REROUTE_LIMIT_TINY_POOL, 10)  || 5);
+const IMPORT_ACTIVE_ACCOUNT_REROUTE_LIMIT_SMALL_POOL = Math.max(1, parseInt(process.env.IMPORT_ACTIVE_ACCOUNT_REROUTE_LIMIT_SMALL_POOL, 10) || 3);
+const IMPORT_TRUE_ACTIVE_POOL_TINY_THRESHOLD  = Math.max(1, parseInt(process.env.IMPORT_TRUE_ACTIVE_POOL_TINY_THRESHOLD, 10)  || 1);
+const IMPORT_TRUE_ACTIVE_POOL_SMALL_THRESHOLD = Math.max(2, parseInt(process.env.IMPORT_TRUE_ACTIVE_POOL_SMALL_THRESHOLD, 10) || 2);
+function getEffectiveAccountRerouteLimit(trueActivePoolSize) {
+  if (trueActivePoolSize <= IMPORT_TRUE_ACTIVE_POOL_TINY_THRESHOLD)  return IMPORT_ACTIVE_ACCOUNT_REROUTE_LIMIT_TINY_POOL;
+  if (trueActivePoolSize <= IMPORT_TRUE_ACTIVE_POOL_SMALL_THRESHOLD) return IMPORT_ACTIVE_ACCOUNT_REROUTE_LIMIT_SMALL_POOL;
+  return IMPORT_ACTIVE_ACCOUNT_REROUTE_LIMIT;
+}
+const MIN_IMPORT_ACTIVE_POOL_SIZE = Math.max(1, parseInt(process.env.MIN_IMPORT_ACTIVE_POOL_SIZE, 10) || 3);                 // D: 低于此池规模禁用主动 reroute
 const HEALTH_CHECK_TIMEOUT_MS = 5000;
 const START_ACCOUNT_CONNECT_TIMEOUT_MS = Math.max(5000, parseInt(process.env.START_ACCOUNT_CONNECT_TIMEOUT_MS, 10) || 30000);
 const START_ACCOUNT_GETME_TIMEOUT_MS = Math.max(5000, parseInt(process.env.START_ACCOUNT_GETME_TIMEOUT_MS, 10) || 15000);
@@ -145,9 +287,11 @@ function parseJsonArray(value) {
 function countReadyProtocolSendersForGroup(group) {
   const pool = parseJsonArray(group && group.account_pool);
   const poolSet = new Set(pool);
-  return getRunningAccountEntries()
-    .filter(({ account }) => pool.length === 0 || poolSet.has(account.id))
-    .length;
+  let entries = getRunningAccountEntries();
+  if (pool.length > 0) {
+    entries = entries.filter(({ account }) => poolSet.has(account.id));
+  }
+  return protocolHealth.filterLimitedAccounts(entries, 'send_card').entries.length;
 }
 
 function countConfiguredProtocolSendersForGroup(group) {
@@ -156,7 +300,11 @@ function countConfiguredProtocolSendersForGroup(group) {
     SELECT id FROM accounts
     WHERE status = 1
       AND (role = 'sender' OR role = 'both' OR role IS NULL)
-      AND COALESCE(health_status, 'active') NOT IN ('banned','restricted','flood')
+      AND COALESCE(send_status, health_status, 'active') NOT IN ('banned','restricted','flood','frozen','dead')
+      AND (
+        COALESCE(resolve_status, health_status, 'active') NOT IN ('banned','restricted','flood','frozen','dead')
+        OR COALESCE(import_status, 'unknown') NOT IN ('banned','restricted','flood','frozen','dead')
+      )
     ORDER BY id ASC
   `).all();
   if (pool.length > 0) {
@@ -210,27 +358,93 @@ function messageKey(accountId, message) {
 
 async function resolveTelegramUserByPhone(client, phoneNumber, accountId) {
   const phone = normalizePhoneNumber(phoneNumber);
+  const accountRow = db.prepare('SELECT * FROM accounts WHERE id = ?').get(accountId);
+  if (accountRow && protocolHealth.isAccountLimitedFor(accountRow, 'resolve').limited) {
+    console.warn(`[Contact] ResolvePhone skipped for #${accountId}: resolve hard-limit`);
+    return { user: null, errorCode: 'RESOLVE_STATUS_LIMITED' };
+  }
   try {
     const resolved = await client.invoke(new Api.contacts.ResolvePhone({ phone }));
     const user = resolved.users && resolved.users[0];
     if (user) {
       console.log(`[Contact] Resolved ${phoneNumber} -> ${user.firstName || ''} ${user.lastName || ''} (${user.id})`.trim());
       stats.recordResolveResult(accountId, true);
-      return user;
+      return { user, errorCode: null };
     }
     stats.recordResolveResult(accountId, false);
   } catch (err) {
-    console.warn(`[Contact] ResolvePhone failed for ${phoneNumber}:`, err.message);
+    const msg = String(err.message || err);
+    console.warn(`[Contact] ResolvePhone failed for ${phoneNumber}:`, msg);
+    // 本地 client/session 连接态异常：这是 transient 的本地连接问题，
+    // 不等于号码无效、不等于 resolve 受限、不等于 Telegram 封号。
+    // 因此：不调用 applyProtocolLimitToAccount、不计入 resolve 失败统计，让 rotation 继续换号重试。
+    if (contactErrors.isClientDisconnectedError(msg)) {
+      console.warn(`[Contact] ResolvePhone client-disconnected (transient) for #${accountId}; suppress resolve limit & stat`);
+      return {
+        user: null,
+        errorCode: contactErrors.CONTACT_ERROR_CODES.RESOLVE_CLIENT_DISCONNECTED,
+        errorMessage: msg,
+        clientDisconnected: true,
+      };
+    }
     stats.recordResolveResult(accountId, false);
+    protocolHealth.applyProtocolLimitToAccount(accountId, err, 'resolve', null);
+    if (msg.toUpperCase().includes('PHONE_NOT_OCCUPIED')) {
+      return { user: null, errorCode: 'RESOLVE_PHONE_NOT_OCCUPIED', errorMessage: msg };
+    }
+    return { user: null, errorCode: 'RESOLVE_FAILED', errorMessage: msg };
   }
-  return null;
+  return { user: null, errorCode: contactErrors.CONTACT_ERROR_CODES.RESOLVE_USERS_EMPTY };
+}
+
+// 连续多次 retryContacts 之后判定该账号 ImportContacts 被 Telegram 软限制。
+const importRetryCounter = new Map(); // accountId -> 连续 retryContacts 次数
+// 批次 C：阈值从 3 提升为 5（env 可调），减少软限误标；retryContacts 是 Telegram 软限制信号，
+// 3 次过于激进，且历史已造成 173 个 ever-succeeded 账号被永久标 restricted（参 README）。
+const IMPORT_RETRY_SOFT_LIMIT = Math.max(1, parseInt(process.env.IMPORT_RETRY_SOFT_LIMIT, 10) || 5);
+// 批次 C：被标 restricted 后的自动到期窗口（小时）。到期后由运行时 isAccountLimitedFor 重新评估，
+// 之前未设到期时间是 412/422 账号"永久 restricted"的结构性根因（参 README 第八章）。
+const IMPORT_RESTRICTED_AUTO_RECOVER_HOURS = Math.max(1, parseInt(process.env.IMPORT_RESTRICTED_AUTO_RECOVER_HOURS, 10) || 6);
+
+function markImportRestrictedByRetry(accountId, reason) {
+  if (!accountId) return;
+  // 批次 C：同步设置 import_limited_until = now + N hours（默认 6h），让 import 能力池能自我恢复。
+  // 仍保留 import_status='restricted' 与 protocolHealth.markAccountLimited 的运行时 cooldown，
+  // 仅新增 DB 字段，让到期后下次运行时评估能转回 unknown，避免一次软限永久标记。
+  db.prepare(`
+    UPDATE accounts SET
+      import_status = 'restricted',
+      import_limited_until = datetime('now', '+' || ? || ' hours'),
+      ability_last_error = ?,
+      last_error = COALESCE(last_error, ?),
+      updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(IMPORT_RESTRICTED_AUTO_RECOVER_HOURS, reason, reason, accountId);
+  try {
+    protocolHealth.markAccountLimited(
+      accountId,
+      'import',
+      'ACCOUNT_IMPORT_SOFT_LIMITED',
+      IMPORT_RESTRICTED_AUTO_RECOVER_HOURS * 60,
+      { unit: 'minutes' },
+    );
+  } catch (_) {}
+  try { require('./account-policy').applyDisableIfNeeded(accountId); } catch (_) {}
 }
 
 async function importTelegramContact(client, phoneNumber, fallbackUser, accountId) {
   const phone = normalizePhoneNumber(phoneNumber);
   const cacheKey = `${accountId || 'unknown'}:${phone}`;
   if (contactCache.has(cacheKey)) {
-    return contactCache.get(cacheKey);
+    const cached = contactCache.get(cacheKey);
+    return { user: cached, errorCode: null };
+  }
+
+  const accountRow = accountId ? db.prepare('SELECT * FROM accounts WHERE id = ?').get(accountId) : null;
+  if (accountRow && protocolHealth.isAccountLimitedFor(accountRow, 'import').limited) {
+    console.warn(`[Contact] ImportContacts skipped for #${accountId}: import hard-limit`);
+    if (fallbackUser) contactCache.set(cacheKey, fallbackUser);
+    return { user: fallbackUser || null, errorCode: null };
   }
 
   const firstName = fallbackUser && fallbackUser.firstName ? fallbackUser.firstName : phone;
@@ -250,18 +464,572 @@ async function importTelegramContact(client, phoneNumber, fallbackUser, accountI
     const user = imported.users && imported.users[0];
     if (user) {
       console.log(`[Contact] Imported ${phoneNumber} -> ${user.firstName || ''} ${user.lastName || ''} (${user.id})`.trim());
+      stats.recordImportResult(accountId, true);
+      importRetryCounter.set(accountId, 0);
       contactCache.set(cacheKey, user);
-      return user;
+      return { user, errorCode: null };
+    }
+    const retryList = Array.isArray(imported.retryContacts) ? imported.retryContacts : [];
+    if (retryList.length > 0) {
+      const next = (importRetryCounter.get(accountId) || 0) + 1;
+      importRetryCounter.set(accountId, next);
+      console.warn(`[Contact] ImportContacts soft-limited (retryContacts=${retryList.length}) for ${phoneNumber} acc=${accountId} streak=${next}`);
+      businessLog.count('IMPORT_RETRY_LATER', accountId, { phone, streak: next });
+      if (next >= IMPORT_RETRY_SOFT_LIMIT) {
+        markImportRestrictedByRetry(accountId, `ImportContacts 连续 ${next} 次回 retryContacts（Telegram 软限制）`);
+      }
+      stats.recordImportResult(accountId, false);
+      return { user: fallbackUser || null, errorCode: contactErrors.CONTACT_ERROR_CODES.IMPORT_NO_USER };
     }
     console.warn(`[Contact] ImportContacts returned no user for ${phoneNumber}`);
+    stats.recordImportResult(accountId, false);
+    importRetryCounter.set(accountId, 0);
+    return {
+      user: fallbackUser || null,
+      errorCode: fallbackUser
+        ? contactErrors.CONTACT_ERROR_CODES.IMPORT_NO_USER
+        : contactErrors.CONTACT_ERROR_CODES.IMPORT_NO_USER,
+    };
   } catch (err) {
     console.warn(`[Contact] ImportContacts failed for ${phoneNumber}:`, err.message);
+    stats.recordImportResult(accountId, false);
+    const msg = String(err.errorMessage || err.message || err).toUpperCase();
+    if (msg.includes('FLOOD_WAIT') || msg.includes('PEER_FLOOD') || msg.includes('USER_RESTRICTED') || msg.includes('FROZEN')) {
+      const status = msg.includes('FLOOD_WAIT') ? 'flood' : (msg.includes('FROZEN') ? 'frozen' : 'restricted');
+      db.prepare(`
+        UPDATE accounts SET
+          import_status = ?,
+          ability_last_error = ?,
+          last_error = ?,
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+      `).run(status, err.message || String(err), err.message || String(err), accountId);
+      protocolHealth.applyProtocolLimitToAccount(accountId, err, 'import', null);
+    } else {
+      const code = protocolHealth.normalizeProtocolErrorCode(err);
+      if (protocolHealth.SEVERE_ERROR_CODES.has(code)) {
+        protocolHealth.applyProtocolLimitToAccount(accountId, err, 'import', null);
+      }
+    }
   }
 
   if (fallbackUser) {
     contactCache.set(cacheKey, fallbackUser);
+    return { user: fallbackUser, errorCode: contactErrors.CONTACT_ERROR_CODES.IMPORT_NO_USER };
   }
-  return fallbackUser || null;
+  return {
+    user: null,
+    errorCode: contactErrors.CONTACT_ERROR_CODES.IMPORT_CONTACT_FAILED,
+  };
+}
+
+function shouldSkipResolveBeforeSend(accountConfig = {}) {
+  const resolveStatus = String(accountConfig.resolve_status || '').toLowerCase();
+  const importStatus = String(accountConfig.import_status || '').toLowerCase();
+  const sendStatus = String(accountConfig.send_status || accountConfig.health_status || 'active').toLowerCase();
+  return resolveStatus === 'restricted'
+    && !['restricted', 'flood', 'frozen', 'dead', 'banned'].includes(importStatus)
+    && !['restricted', 'flood', 'frozen', 'dead', 'banned'].includes(sendStatus);
+}
+
+function hasUsableContactAcquisition(account = {}, context = {}) {
+  return canAccountAcquireContactForSend(account, context);
+}
+
+function getStrongPhoneResolutionCache(phoneNumber) {
+  const row = db.prepare('SELECT * FROM phone_resolution_cache WHERE phone = ?').get(normalizePhoneNumber(phoneNumber));
+  if (!row || String(row.status || '').toLowerCase() !== 'resolved') return null;
+  const userId = row.user_id != null ? String(row.user_id).trim() : '';
+  if (!userId || userId === '0') return null;
+  return row;
+}
+
+function hasStrongPhoneResolutionCache(phoneNumber) {
+  return !!getStrongPhoneResolutionCache(phoneNumber);
+}
+
+function extractTelegramUserId(user) {
+  if (!user || user.id == null) return null;
+  const id = user.id;
+  const s = id && id.toString ? id.toString() : String(id);
+  return s && s !== '0' ? s : null;
+}
+
+/** phone-only contact path：resolve-first；import 仅 fallback，不作第一 hard gate */
+function deriveContactPathAbility(account = {}, context = {}) {
+  const decision = {
+    contactPathMode: 'blocked',
+    resolveAllowed: false,
+    importAllowed: false,
+    importRequired: false,
+    canEnter: false,
+    contactPathBlockReason: null,
+  };
+  if (!account || Number(account.status) !== 1) {
+    decision.contactPathBlockReason = 'DISABLED';
+    return decision;
+  }
+  if (protocolHealth.isAccountLimitedFor(account, 'global').limited) {
+    const g = protocolHealth.isAccountLimitedFor(account, 'global');
+    decision.contactPathBlockReason = `GLOBAL_${g.reason}`;
+    return decision;
+  }
+  if (protocolHealth.isAccountLimitedFor(account, 'send_card').limited) {
+    const s = protocolHealth.isAccountLimitedFor(account, 'send_card');
+    decision.contactPathBlockReason = `SEND_${s.reason}`;
+    return decision;
+  }
+  decision.resolveAllowed = !protocolHealth.isAccountLimitedFor(account, 'resolve').limited;
+  decision.importAllowed = !protocolHealth.isAccountLimitedFor(account, 'import').limited;
+
+  if (context.strongCache) {
+    decision.contactPathMode = 'cache';
+    decision.canEnter = true;
+    return decision;
+  }
+  if (shouldSkipResolveBeforeSend(account)) {
+    decision.contactPathMode = 'import_only';
+    decision.importRequired = true;
+    decision.canEnter = decision.importAllowed;
+    if (!decision.canEnter) decision.contactPathBlockReason = 'IMPORT_PATH_LIMITED';
+    return decision;
+  }
+  decision.contactPathMode = 'resolve_first';
+  decision.canEnter = decision.resolveAllowed;
+  if (!decision.canEnter) decision.contactPathBlockReason = 'RESOLVE_PATH_LIMITED';
+  return decision;
+}
+
+function canUseResolveFirstForPhoneSend(account = {}, context = {}) {
+  return deriveContactPathAbility(account, context).canEnter;
+}
+
+function getContactPathDecision(account = {}, context = {}) {
+  return deriveContactPathAbility(account, context);
+}
+
+function canAccountAcquireContactForSend(account = {}, context = {}) {
+  return canUseResolveFirstForPhoneSend(account, context);
+}
+
+function canAccountSendPhoneOnlyCard(account = {}, context = {}) {
+  return canAccountAcquireContactForSend(account, context);
+}
+
+const CONTACT_ACQUIRE_FAILURE_REASONS = new Set([
+  'RESOLVE_IMPORT_NO_USER',
+  contactErrors.CONTACT_ERROR_CODES.RESOLVE_USERS_EMPTY,
+  'RESOLVE_PHONE_NOT_OCCUPIED',
+  'IMPORT_NO_USER',
+  'IMPORT_NO_USER_RESOLVE_RESTRICTED',
+  contactErrors.CONTACT_ERROR_CODES.IMPORT_CONTACT_FAILED,
+  contactErrors.CONTACT_ERROR_CODES.CONTACT_ACQUIRE_EXHAUSTED,
+  'CONTACT_USER_ID_MISSING',
+  'RESOLVE_STATUS_LIMITED',
+  'RESOLVE_FAILED',
+  contactErrors.CONTACT_ERROR_CODES.RESOLVE_CLIENT_DISCONNECTED,
+  'PHONE_CONTACT_ACQUIRE_LIMIT_REACHED',
+  'PROTOCOL_CONTACT_ACQUIRE_EXHAUSTED',
+]);
+
+// protocolHealth.normalizeProtocolErrorCode 不认识这些 contact-acquire 专用细码
+// （会统一返回 UNKNOWN）。此处做兜底归一，避免 protocol_error_reason 落成 UNKNOWN。
+const CONTACT_DETAIL_CODES = new Set([
+  contactErrors.CONTACT_ERROR_CODES.RESOLVE_CLIENT_DISCONNECTED,
+  'RESOLVE_FAILED',
+  'RESOLVE_STATUS_LIMITED',
+  contactErrors.CONTACT_ERROR_CODES.RESOLVE_USERS_EMPTY,
+  contactErrors.CONTACT_ERROR_CODES.IMPORT_NO_USER,
+  'IMPORT_NO_USER_RESOLVE_RESTRICTED',
+  contactErrors.CONTACT_ERROR_CODES.IMPORT_CONTACT_FAILED,
+  contactErrors.CONTACT_ERROR_CODES.CONTACT_ACQUIRE_EXHAUSTED,
+  'CONTACT_USER_ID_MISSING',
+  'ACCOUNT_IMPORT_SOFT_LIMITED',
+]);
+
+function normalizeContactDetailCode(reason) {
+  const raw = String(reason || '').trim().toUpperCase();
+  if (!raw) return null;
+  if (CONTACT_DETAIL_CODES.has(raw)) return raw;
+  if (contactErrors.isClientDisconnectedError(raw)) {
+    return contactErrors.CONTACT_ERROR_CODES.RESOLVE_CLIENT_DISCONNECTED;
+  }
+  return null;
+}
+
+const SEND_PAYLOAD_FAILURE_REASONS = new Set([
+  'SENT_USER_ID_ZERO',
+  'CONTACT_PAYLOAD_USER_ID_ZERO',
+  'CONTACT_PEER_BUILD_FAILED',
+]);
+
+function isContactAcquireFailureReason(reason) {
+  const code = protocolHealth.normalizeProtocolErrorCode(reason);
+  const detail = normalizeContactDetailCode(reason);
+  return CONTACT_ACQUIRE_FAILURE_REASONS.has(code)
+    || (detail && CONTACT_ACQUIRE_FAILURE_REASONS.has(detail))
+    || String(reason || '').toUpperCase().includes('RESOLVE_IMPORT')
+    || String(reason || '').toUpperCase().includes('PHONE_NOT_OCCUPIED');
+}
+
+function isSendPayloadFailureReason(reason) {
+  const code = protocolHealth.normalizeProtocolErrorCode(reason);
+  return SEND_PAYLOAD_FAILURE_REASONS.has(code);
+}
+
+function isTargetPayloadDisqualifyingFailureReason(reason) {
+  const code = protocolHealth.normalizeProtocolErrorCode(reason);
+  if (isContactAcquireFailureReason(code)) return true;
+  if (code === 'ACCOUNT_IMPORT_SOFT_LIMITED') return true;
+  if (code === 'FLOOD_WAIT' || code === 'TOO_MANY_REQUESTS') return true;
+  const upper = String(reason || '').toUpperCase();
+  return upper.includes('FLOOD_WAIT')
+    || upper.includes('PEER_FLOOD')
+    || upper.includes('CONTACT_PATH_LIMITED')
+    || upper.includes('GLOBAL_')
+    || upper.includes('SEND_STATUS')
+    || upper.includes('IMPORT_STATUS')
+    || upper.includes('RESOLVE_STATUS');
+}
+
+function isQualifyingTargetPayloadZeroEvidence(result = {}) {
+  if (!result || result.ok) return false;
+  const code = protocolHealth.normalizeProtocolErrorCode(result.reason || result.protocolErrorReason);
+  if (code !== 'SENT_USER_ID_ZERO') return false;
+  if (result.countsAsContactAcquire) return false;
+  if (isTargetPayloadDisqualifyingFailureReason(code)) return false;
+  const resolvedUserId = result.resolvedUserId != null ? String(result.resolvedUserId).trim() : '';
+  if (!resolvedUserId || resolvedUserId === '0') return false;
+  if (!result.payloadRetryAttempted || result.payloadRetrySuccess) return false;
+  const initialZero = result.returnedUserId === '0' || result.payloadUserIdZero === true;
+  const retryZero = result.payloadRetryReturnedUserId === '0'
+    || (result.payloadRetryReturnedUserId == null && initialZero);
+  return initialZero && retryZero;
+}
+
+function createTargetPayloadFailureTracker(threshold = TARGET_PAYLOAD_FAILURE_THRESHOLD) {
+  return {
+    threshold: Math.max(1, parseInt(threshold, 10) || TARGET_PAYLOAD_FAILURE_THRESHOLD),
+    samples: [],
+    seenAccountIds: new Set(),
+    canonicalUserId: null,
+    triggered: false,
+    importActiveSampleCount: 0,        // 方案C：样本中 import-active 账号数
+    poolImportCapabilityMissing: false, // 方案C：达阈值但全是 import-restricted/skip
+  };
+}
+
+// 方案C：早停精化。第 4 参数 importActive 表示贡献该 payload-zero 样本的账号是否具备 import 能力。
+// 判定「目标号码 payload 问题」(target_contact_payload) 前，要求样本中至少含 1 个 import-active 账号；
+// 若达阈值但全部样本来自 import-restricted/import-skipped 账号，则不归因为目标问题，
+// 而标记 poolImportCapabilityMissing（仅用于日志/落库/报表，不禁号、不清状态）。
+function recordTargetPayloadEvidence(tracker, accountId, result, importActive = false) {
+  if (!tracker || tracker.triggered) {
+    return { triggered: false, count: tracker ? tracker.samples.length : 0 };
+  }
+  if (!isQualifyingTargetPayloadZeroEvidence(result)) {
+    return { triggered: false, count: tracker.samples.length, qualifying: false };
+  }
+  const resolvedUserId = String(result.resolvedUserId);
+  if (tracker.canonicalUserId != null && tracker.canonicalUserId !== resolvedUserId) {
+    tracker.samples = [];
+    tracker.seenAccountIds.clear();
+    tracker.importActiveSampleCount = 0;
+    tracker.poolImportCapabilityMissing = false;
+  }
+  tracker.canonicalUserId = resolvedUserId;
+  if (tracker.seenAccountIds.has(accountId)) {
+    return { triggered: false, count: tracker.samples.length, qualifying: true, duplicateAccount: true };
+  }
+  tracker.seenAccountIds.add(accountId);
+  tracker.samples.push({
+    accountId,
+    resolvedUserId,
+    returnedUserId: result.returnedUserId,
+    payloadRetryReturnedUserId: result.payloadRetryReturnedUserId,
+    importActive: !!importActive,
+  });
+  if (importActive) tracker.importActiveSampleCount += 1;
+  if (tracker.samples.length >= tracker.threshold) {
+    if (tracker.importActiveSampleCount >= 1) {
+      tracker.triggered = true;
+      return {
+        triggered: true,
+        count: tracker.samples.length,
+        resolvedUserId,
+        accountIds: tracker.samples.map(s => s.accountId),
+      };
+    }
+    // 达阈值但无 import-active 样本：归因为 pool import 能力缺失（不是目标号码问题）。
+    // 批次 B-fix：仍必须 triggered=true 以触发 early-stop，否则 rotation 会继续遍历所有账号，
+    // 导致同号码被多账号重复 InputMediaContact（payload userId=0 + deleteMessages revoke），
+    // 给目标用户造成视觉骚扰（参见 #395 回归）。归因区分通过 poolImportCapabilityMissing
+    // 标志透传到 buildTargetContactPayloadEarlyStopResult / mapProtocolItemFailureFields。
+    tracker.poolImportCapabilityMissing = true;
+    tracker.triggered = true;
+    return {
+      triggered: true,
+      count: tracker.samples.length,
+      qualifying: true,
+      poolImportCapabilityMissing: true,
+      resolvedUserId,
+      accountIds: tracker.samples.map(s => s.accountId),
+    };
+  }
+  return { triggered: false, count: tracker.samples.length, qualifying: true };
+}
+
+function buildTargetContactPayloadEarlyStopResult({
+  normalizedPhone,
+  attemptState,
+  taskRotationState,
+  attempts,
+  account,
+  tracker,
+}) {
+  // 批次 B-fix：根据 tracker.poolImportCapabilityMissing 切换归因。
+  // 两种归因共享 early-stop 路径（同样 break rotation），仅在 reason/owner/log tag 上区分；
+  // 不论哪种归因都不禁号、不清 cooldown、不改账号状态。
+  const poolMissing = !!(tracker && tracker.poolImportCapabilityMissing);
+  attemptState.lastDetailedError = poolMissing ? 'POOL_IMPORT_CAPABILITY_MISSING' : 'SENT_USER_ID_ZERO';
+  attemptState.lastFailureOwner = poolMissing ? 'pool_import_capability' : 'target_contact_payload';
+  const extras = buildRotationAttemptExtras(attemptState);
+  const logTag = poolMissing ? 'POOL_IMPORT_CAPABILITY_MISSING_EARLY_STOP' : 'TARGET_CONTACT_PAYLOAD_EARLY_STOP';
+  console.warn(`[ProtocolLimit] ${logTag} ${JSON.stringify({
+    phone: normalizedPhone,
+    targetPayloadFailureThreshold: tracker.threshold,
+    targetPayloadFailureCount: tracker.samples.length,
+    targetPayloadResolvedUserId: tracker.canonicalUserId,
+    targetPayloadAccountIds: tracker.samples.map(s => s.accountId),
+    sendEffectiveAttempts: attemptState.sendEffectiveAttempts,
+    contactAcquireAttempts: attemptState.contactAcquireAttempts,
+    finalFailureOwner: attemptState.lastFailureOwner,
+    protocol_error_reason: poolMissing ? 'POOL_IMPORT_CAPABILITY_MISSING' : 'SENT_USER_ID_ZERO',
+    error_reason: poolMissing ? 'POOL_IMPORT_CAPABILITY_MISSING' : 'CONTACT_PAYLOAD_USER_ID_ZERO',
+    poolImportCapabilityMissing: poolMissing,
+  })}`);
+  return {
+    ok: false,
+    phone: normalizedPhone,
+    reason: poolMissing ? 'POOL_IMPORT_CAPABILITY_MISSING' : 'CONTACT_PAYLOAD_USER_ID_ZERO',
+    protocolErrorReason: poolMissing ? 'POOL_IMPORT_CAPABILITY_MISSING' : 'SENT_USER_ID_ZERO',
+    errorReason: poolMissing ? 'POOL_IMPORT_CAPABILITY_MISSING' : 'CONTACT_PAYLOAD_USER_ID_ZERO',
+    finalFailureOwner: poolMissing ? 'pool_import_capability' : 'target_contact_payload',
+    targetPayloadFailureEarlyStop: !poolMissing,
+    poolImportCapabilityEarlyStop: poolMissing,
+    targetPayloadFailureThreshold: tracker.threshold,
+    targetPayloadFailureCount: tracker.samples.length,
+    targetPayloadResolvedUserId: tracker.canonicalUserId,
+    targetPayloadAccountIds: tracker.samples.map(s => s.accountId),
+    accountId: account && account.id,
+    accountPhone: account && account.phone_number,
+    attempts,
+    ...extras,
+    scopeKey: taskRotationState.scopeKey,
+    rotationStartAccountId: taskRotationState.rotationStartAccountId,
+    rotationEndAccountId: taskRotationState.rotationEndAccountId,
+    cursorPersistedAccountId: taskRotationState.cursorPersistedAccountId || null,
+  };
+}
+
+function mapResolveImportFailureReason({ skipResolve, resolvedUser, resolveErrorCode, importErrorCode, softLimited }) {
+  return contactErrors.classifyContactAcquireFailure({
+    skipResolve,
+    resolvedUser,
+    resolveErrorCode,
+    importErrorCode,
+    softLimited,
+    contactAcquireExhausted: false,
+  });
+}
+
+function mapProtocolItemFailureFields(r) {
+  if (r.ok) {
+    return {
+      protocolErrorReason: null,
+      errorReason: null,
+      fallbackStage: 'protocol_success',
+      finalFailureOwner: null,
+    };
+  }
+  // 批次 B-fix：pool_import_capability 早停优先短路（必须放在 target_contact_payload 之前），
+  // 防止 finalFailureOwner='pool_import_capability' 但带 targetPayloadFailureEarlyStop=false 时误归类。
+  if (r.poolImportCapabilityEarlyStop || r.finalFailureOwner === 'pool_import_capability') {
+    return {
+      protocolErrorReason: r.protocolErrorReason || 'POOL_IMPORT_CAPABILITY_MISSING',
+      errorReason: r.errorReason || 'POOL_IMPORT_CAPABILITY_MISSING',
+      fallbackStage: 'protocol_payload_failed',
+      finalFailureOwner: 'pool_import_capability',
+    };
+  }
+  if (r.targetPayloadFailureEarlyStop || r.finalFailureOwner === 'target_contact_payload') {
+    return {
+      protocolErrorReason: r.protocolErrorReason || 'SENT_USER_ID_ZERO',
+      errorReason: r.errorReason || 'CONTACT_PAYLOAD_USER_ID_ZERO',
+      fallbackStage: 'protocol_payload_failed',
+      finalFailureOwner: 'target_contact_payload',
+    };
+  }
+  const protocolErrorReason = r.protocolErrorReason || r.lastDetailedError || r.reason || 'UNKNOWN';
+  let errorReason = r.errorReason || r.reason || protocolErrorReason;
+  if (protocolErrorReason === 'SENT_USER_ID_ZERO' || r.reason === 'SENT_USER_ID_ZERO') {
+    errorReason = r.errorReason || 'CONTACT_PAYLOAD_USER_ID_ZERO';
+  }
+  const owner = r.finalFailureOwner || classifyFinalFailureOwner({
+    lastDetailedError: protocolErrorReason,
+    contactAcquireAttempts: r.contactAcquireAttempts || 0,
+    sendEffectiveAttempts: r.sendEffectiveAttempts || r.effectiveAttempts || 0,
+  });
+  let fallbackStage = 'protocol_failed';
+  if (owner === 'contact_acquisition' || isContactAcquireFailureReason(protocolErrorReason)) {
+    fallbackStage = 'protocol_contact_acquire_exhausted';
+  } else if (owner === 'send_payload' || isSendPayloadFailureReason(protocolErrorReason)) {
+    fallbackStage = 'protocol_payload_failed';
+  } else if (owner === 'account_or_pool') {
+    fallbackStage = 'protocol_capacity_exhausted';
+  } else if (String(errorReason).includes('EXHAUSTED') || String(errorReason).includes('LIMIT')) {
+    fallbackStage = owner === 'send_card' ? 'protocol_capacity_exhausted' : 'protocol_contact_acquire_exhausted';
+  }
+  return { protocolErrorReason, errorReason, fallbackStage, finalFailureOwner: owner };
+}
+
+function classifyFinalFailureOwner({ lastDetailedError, contactAcquireAttempts, sendEffectiveAttempts, targetPayloadFailureEarlyStop, poolImportCapabilityEarlyStop }) {
+  if (poolImportCapabilityEarlyStop) return 'pool_import_capability';
+  if (targetPayloadFailureEarlyStop) return 'target_contact_payload';
+  const code = protocolHealth.normalizeProtocolErrorCode(lastDetailedError);
+  if (isSendPayloadFailureReason(code)) return 'send_payload';
+  if (isContactAcquireFailureReason(code)) return 'contact_acquisition';
+  if (code === 'PROTOCOL_SEND_ATTEMPT_LIMIT_REACHED' || code === 'ACCOUNT_ATTEMPT_LIMIT_REACHED') {
+    return sendEffectiveAttempts > 0 ? 'send_card' : 'contact_acquisition';
+  }
+  if (code === 'PROTOCOL_CONTACT_ACQUIRE_EXHAUSTED' || code === 'PHONE_CONTACT_ACQUIRE_LIMIT_REACHED') {
+    return 'contact_acquisition';
+  }
+  if (code === 'NO_AVAILABLE_HEALTHY_PROTOCOL_ACCOUNT' || code === 'CONTACT_PATH_LIMITED') {
+    return 'account_or_pool';
+  }
+  if (contactAcquireAttempts > 0 && sendEffectiveAttempts === 0) return 'contact_acquisition';
+  if (sendEffectiveAttempts > 0) return 'send_card';
+  return 'target_unconfirmed';
+}
+
+function buildContactSendResultMeta(reason, extra = {}) {
+  let code = protocolHealth.normalizeProtocolErrorCode(reason || extra.reason);
+  // protocolHealth 不认识 contact-acquire 专用细码（如 RESOLVE_CLIENT_DISCONNECTED /
+  // RESOLVE_FAILED），会返回 UNKNOWN。此处兜底保留细码，避免 protocol_error_reason 落成 UNKNOWN。
+  if (code === 'UNKNOWN') {
+    const detail = normalizeContactDetailCode(reason || extra.reason);
+    if (detail) code = detail;
+  }
+  const contactAcquire = extra.countsAsContactAcquire != null
+    ? extra.countsAsContactAcquire
+    : isContactAcquireFailureReason(code);
+  const sendAttempt = extra.countsAsSendAttempt != null
+    ? extra.countsAsSendAttempt
+    : (!contactAcquire && !extra.skipped && code !== 'ACCOUNT_CONTACT_ACQUISITION_UNAVAILABLE');
+  let failureOwner = extra.failureOwner || null;
+  if (!failureOwner) {
+    if (contactAcquire) failureOwner = 'contact_acquisition';
+    else if (isSendPayloadFailureReason(code)) failureOwner = 'send_payload';
+    else if (sendAttempt) failureOwner = 'send_card';
+    else failureOwner = 'account_or_pool';
+  }
+  return {
+    countsAsContactAcquire: contactAcquire,
+    countsAsSendAttempt: sendAttempt,
+    failureOwner,
+    detailedError: code,
+  };
+}
+
+function getPhoneOnlySendPrecheckSkip(account, phoneContext = {}, taskUnavailableState = null, unavailableAccountIds = null) {
+  if (!account || !account.id) return { kind: 'other', reason: 'NO_ACCOUNT' };
+  if (unavailableAccountIds && unavailableAccountIds.has(account.id)) {
+    return { kind: 'unavailable', reason: 'TASK_UNAVAILABLE' };
+  }
+  if (taskUnavailableState && protocolHealth.isTaskAccountUnavailable(taskUnavailableState, account.id, 'send_card')) {
+    return { kind: 'unavailable', reason: 'TASK_LIMIT_SEND' };
+  }
+  const globalLim = protocolHealth.isAccountLimitedFor(account, 'global');
+  if (globalLim.limited) {
+    return { kind: 'limited', reason: `GLOBAL_${globalLim.reason}`, detail: globalLim.detail };
+  }
+  const sendLim = protocolHealth.isAccountLimitedFor(account, 'send_card');
+  if (sendLim.limited) {
+    return { kind: 'limited', reason: `SEND_${sendLim.reason}`, detail: sendLim.detail };
+  }
+  const pathDecision = getContactPathDecision(account, phoneContext);
+  if (!pathDecision.canEnter) {
+    const blockReason = pathDecision.contactPathBlockReason || 'CONTACT_PATH_LIMITED';
+    return {
+      kind: 'limited',
+      reason: blockReason,
+      contactPathMode: pathDecision.contactPathMode,
+      resolveAllowed: pathDecision.resolveAllowed,
+      importAllowed: pathDecision.importAllowed,
+      importRequired: pathDecision.importRequired,
+    };
+  }
+  return null;
+}
+
+function isHardLimitSkipReason(reason) {
+  const code = protocolHealth.normalizeProtocolErrorCode(reason);
+  if (code === 'ACCOUNT_IMPORT_SOFT_LIMITED') return true;
+  if (code === 'FLOOD_WAIT' || code === 'TOO_MANY_REQUESTS') return true;
+  if (protocolHealth.SEVERE_ERROR_CODES.has(code)) return true;
+  const upper = String(reason || '').toUpperCase();
+  return upper.includes('ACCOUNT_CONTACT_ACQUISITION_UNAVAILABLE')
+    || upper.includes('CONTACT_PATH_LIMITED')
+    || upper.includes('GLOBAL_')
+    || upper.includes('SEND_STATUS')
+    || upper.includes('IMPORT_STATUS')
+    || upper.includes('RESOLVE_STATUS');
+}
+
+function isOperationalAccountSkipReason(reason) {
+  const upper = String(reason || '').toUpperCase();
+  return upper.includes('PEER_RESOLVE')
+    || upper.includes('OPERATION_TIMEOUT')
+    || upper.includes('HEALTH_CHECK')
+    || upper.includes('SEND_CONTACT_TIMEOUT_PENDING_VERIFY')
+    || upper.includes('连接断开')
+    || upper.includes('不在群')
+    || upper.includes('CHAT_ID_INVALID')
+    || upper.includes('CHANNEL_PRIVATE')
+    || upper.includes('USER_NOT_PARTICIPANT')
+    || upper.includes('TASK_UNAVAILABLE')
+    || upper.includes('TASK_LIMIT');
+}
+
+function isAccountAttemptUnavailableReason(reason) {
+  return isHardLimitSkipReason(reason) || isOperationalAccountSkipReason(reason);
+}
+
+// 只读判断：该账号当前是否具备 import 能力（ImportContacts 未被 hard-limit）。
+// 用于 contact-card 发卡路由优先级（方案B）与 target-payload early-stop 精化（方案C）。
+// 仅做能力判断，不改账号状态、不禁号、不清 cooldown。
+function isImportActiveAccount(account) {
+  if (!account) return false;
+  try {
+    return !protocolHealth.isAccountLimitedFor(account, 'import').limited;
+  } catch (_) {
+    return false;
+  }
+}
+
+function getAccountSendPrecheckSkip(account, taskUnavailableState, unavailableAccountIds, phoneContext = null) {
+  return getPhoneOnlySendPrecheckSkip(
+    account,
+    phoneContext || { strongCache: false },
+    taskUnavailableState,
+    unavailableAccountIds,
+  );
+}
+
+function bumpLimitedReasonSummary(summary, reason) {
+  const key = String(reason || 'unknown').slice(0, 120);
+  summary[key] = (summary[key] || 0) + 1;
 }
 
 function upsertUser(userId, username, firstName, lastName) {
@@ -390,14 +1158,30 @@ async function archiveAccount(account, category, reason, extra = {}) {
     UPDATE accounts
     SET status = 0,
         health_status = ?,
+        resolve_status = ?,
+        import_status = ?,
+        send_status = ?,
         last_health_check = CURRENT_TIMESTAMP,
         last_error = ?,
+        ability_last_error = ?,
         flood_until = ?,
         updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
-  `).run(category, reason || null, extra.floodUntil || null, account.id);
+  `).run(category, category, category, category, reason || null, reason || null, extra.floodUntil || null, account.id);
   console.warn(`[Archive] Account [${account.phone_number}] archived as ${category}: ${reason}; files:${movedFiles.length}`);
   return { movedFiles: movedFiles.length, archivedTo: archiveDir, category };
+}
+
+function markSendLimited(account, category, reason) {
+  if (!account || !account.id) return;
+  db.prepare(`
+    UPDATE accounts SET
+      send_status = ?,
+      ability_last_error = ?,
+      last_error = ?,
+      updated_at = CURRENT_TIMESTAMP
+    WHERE id = ?
+  `).run(category || 'restricted', reason || null, reason || null, account.id);
 }
 
 async function archiveRestrictedAccount(account, reason) {
@@ -515,75 +1299,456 @@ async function verifyRecentContactSentWithTimeout(client, peer, normalizedPhone)
   });
 }
 
-async function sendContactMTProto(client, peer, phoneNumber, accountConfig = {}) {
-  const normalizedPhone = normalizePhoneNumber(phoneNumber);
+function isValidReturnedContactUserId(sentUserId) {
+  return !!(sentUserId && sentUserId !== '0');
+}
 
-  // 成功率优先：谁发卡谁解析/导入，避免 A 解析、B 发卡造成 userId=0。
-  const resolvedUser = await resolveTelegramUserByPhone(client, normalizedPhone, accountConfig.id);
-  const telegramUser = await importTelegramContact(client, normalizedPhone, resolvedUser, accountConfig.id);
-  if (!telegramUser) {
+function buildContactNamesForSend(telegramUser, normalizedPhone) {
+  let firstName = telegramUser && telegramUser.firstName != null ? String(telegramUser.firstName).trim() : '';
+  let lastName = telegramUser && telegramUser.lastName != null ? String(telegramUser.lastName).trim() : '';
+  if (!firstName || firstName === '.') firstName = normalizedPhone;
+  if (lastName === '.') lastName = '';
+  return { firstName, lastName };
+}
+
+function buildContactVcardForSend(normalizedPhone, firstName, lastName, resolvedUserId, explicitResolvedUserId = false) {
+  const fn = `${firstName} ${lastName}`.trim() || normalizedPhone;
+  const tel = normalizedPhone.startsWith('+') ? normalizedPhone : `+${normalizedPhone}`;
+  let vcard = `BEGIN:VCARD\nVERSION:3.0\nFN:${fn}\nN:${lastName};${firstName};;;\nTEL;TYPE=CELL:${tel}\n`;
+  if (explicitResolvedUserId && resolvedUserId) {
+    vcard += `X-TG-USER-ID:${resolvedUserId}\n`;
+  }
+  return `${vcard}END:VCARD`;
+}
+
+async function sendContactCardOnce(client, peer, normalizedPhone, telegramUser, resolvedUserId, explicitResolvedUserId = false) {
+  const { firstName, lastName } = buildContactNamesForSend(telegramUser, normalizedPhone);
+  const vcard = buildContactVcardForSend(normalizedPhone, firstName, lastName, resolvedUserId, explicitResolvedUserId);
+  const sent = await client.sendFile(peer, {
+    file: new Api.InputMediaContact({
+      phoneNumber: normalizedPhone,
+      firstName,
+      lastName,
+      vcard,
+    }),
+    caption: '',
+  });
+  const media = extractMessageMedia(sent);
+  const sentUserId = extractContactUserIdFromMedia(media);
+  return {
+    sent,
+    sentUserId,
+    messageId: extractMessageId(sent),
+    firstName,
+    lastName,
+    media,
+    explicitResolvedUserId,
+  };
+}
+
+async function deleteInvalidContactMessage(client, peer, sent, normalizedPhone) {
+  if (!sent || !sent.id) return false;
+  try {
+    await client.deleteMessages(peer, [sent.id], { revoke: true });
+    console.warn(`[Contact] Deleted invalid userId:0 card phone:${normalizedPhone} messageId:${sent.id}`);
+    return true;
+  } catch (err) {
+    console.warn(`[Contact] Failed to delete invalid userId:0 card phone:${normalizedPhone}:`, err.message);
+    return false;
+  }
+}
+
+function logContactPayloadDiagnostic(fields) {
+  console.warn(`[Contact] Payload diagnostic ${JSON.stringify({
+    finalFailureOwner: fields.finalFailureOwner || 'send_payload',
+    protocol_error_reason: fields.protocol_error_reason || null,
+    error_reason: fields.error_reason || null,
+    ...fields,
+  })}`);
+}
+
+async function executeContactCardSend(client, peer, normalizedPhone, telegramUser, resolvedUserId, accountConfig, diagContext = {}) {
+  const accountId = accountConfig.id;
+  // 方案A：payload-zero 结构化日志上下文（不含 session/token/StringSession）。
+  const baseDiag = {
+    phone: normalizedPhone,
+    accountId,
+    accountPhone: accountConfig.phone_number || null,
+    taskId: diagContext.taskId != null ? diagContext.taskId : null,
+    contactPathMode: diagContext.contactPathMode || null,
+    resolveStatus: accountConfig.resolve_status || null,
+    importStatus: accountConfig.import_status || null,
+    sendStatus: accountConfig.send_status || accountConfig.health_status || null,
+    resolveAttempted: diagContext.resolveAttempted != null ? diagContext.resolveAttempted : null,
+    importAttempted: diagContext.importAttempted != null ? diagContext.importAttempted : null,
+    importSkippedReason: diagContext.importSkippedReason || null,
+    sendEffectiveAttempts: diagContext.sendEffectiveAttempts != null ? diagContext.sendEffectiveAttempts : null,
+    contactAcquireAttempts: diagContext.contactAcquireAttempts != null ? diagContext.contactAcquireAttempts : null,
+    resolvedUserId,
+  };
+
+  let initial;
+  try {
+    initial = await sendContactCardOnce(client, peer, normalizedPhone, telegramUser, resolvedUserId, false);
+  } catch (err) {
+    throw err;
+  }
+
+  logContactPayloadDiagnostic({
+    ...baseDiag,
+    returnedUserId: initial.sentUserId,
+    payloadUserIdZero: initial.sentUserId === '0',
+    payloadRetryAttempted: false,
+    payloadRetrySuccess: false,
+    stage: 'initial_send',
+  });
+
+  if (isValidReturnedContactUserId(initial.sentUserId)) {
+    stats.recordSentSuccess(accountId);
+    stats.recordSendResult(accountId, true);
+    return {
+      ok: true,
+      phone: normalizedPhone,
+      userId: initial.sentUserId,
+      messageId: initial.messageId,
+      name: `${initial.firstName} ${initial.lastName}`.trim(),
+      payloadRetryAttempted: false,
+      payloadRetrySuccess: false,
+      ...buildContactSendResultMeta(null, { countsAsContactAcquire: false, countsAsSendAttempt: true, failureOwner: 'send_card' }),
+    };
+  }
+
+  await deleteInvalidContactMessage(client, peer, initial.sent, normalizedPhone);
+
+  logContactPayloadDiagnostic({
+    ...baseDiag,
+    returnedUserId: initial.sentUserId,
+    payloadUserIdZero: true,
+    payloadRetryAttempted: false,
+    protocol_error_reason: 'SENT_USER_ID_ZERO',
+    error_reason: resolvedUserId ? 'CONTACT_PAYLOAD_USER_ID_ZERO_PENDING_RETRY' : 'CONTACT_USER_ID_MISSING',
+    finalFailureOwner: 'send_payload',
+    stage: 'initial_user_id_zero',
+  });
+
+  if (!resolvedUserId) {
+    stats.recordSendResult(accountId, false);
     return {
       ok: false,
       skipped: true,
       phone: normalizedPhone,
-      reason: resolvedUser ? 'IMPORT_NO_USER' : 'RESOLVE_IMPORT_NO_USER',
+      reason: 'CONTACT_USER_ID_MISSING',
+      errorReason: 'CONTACT_USER_ID_MISSING',
+      protocolErrorReason: 'CONTACT_USER_ID_MISSING',
+      returnedUserId: initial.sentUserId,
+      payloadUserIdZero: true,
+      payloadRetryAttempted: false,
+      payloadRetrySuccess: false,
+      ...buildContactSendResultMeta('CONTACT_USER_ID_MISSING', {
+        countsAsContactAcquire: true,
+        countsAsSendAttempt: false,
+        failureOwner: 'send_payload',
+      }),
     };
   }
 
-  const firstName = telegramUser && telegramUser.firstName ? telegramUser.firstName : normalizedPhone;
-  const lastName = telegramUser && telegramUser.lastName ? telegramUser.lastName : '';
-
-  let sent;
+  let retry;
   try {
-    sent = await client.sendFile(peer, {
-      file: new Api.InputMediaContact({
-        phoneNumber: normalizedPhone,
-        firstName,
-        lastName,
-        vcard: '',
-      }),
-      caption: '',
+    retry = await sendContactCardOnce(client, peer, normalizedPhone, telegramUser, resolvedUserId, true);
+  } catch (err) {
+    stats.recordSendResult(accountId, false);
+    logContactPayloadDiagnostic({
+      ...baseDiag,
+      returnedUserId: initial.sentUserId,
+      payloadUserIdZero: true,
+      payloadRetryAttempted: true,
+      payloadRetrySuccess: false,
+      payloadRetryReturnedUserId: null,
+      protocol_error_reason: 'SENT_USER_ID_ZERO',
+      error_reason: 'CONTACT_PAYLOAD_USER_ID_ZERO',
+      finalFailureOwner: 'send_payload',
+      stage: 'retry_throw',
+      retryError: err.message,
     });
+    throw err;
+  }
+
+  const retryValid = isValidReturnedContactUserId(retry.sentUserId);
+  logContactPayloadDiagnostic({
+    ...baseDiag,
+    returnedUserId: initial.sentUserId,
+    payloadUserIdZero: true,
+    payloadRetryAttempted: true,
+    payloadRetrySuccess: retryValid,
+    payloadRetryReturnedUserId: retry.sentUserId,
+    protocol_error_reason: retryValid ? null : 'SENT_USER_ID_ZERO',
+    error_reason: retryValid ? null : 'CONTACT_PAYLOAD_USER_ID_ZERO',
+    finalFailureOwner: 'send_payload',
+    stage: 'retry_send',
+  });
+
+  if (retryValid) {
+    stats.recordSentSuccess(accountId);
+    stats.recordSendResult(accountId, true);
+    return {
+      ok: true,
+      phone: normalizedPhone,
+      userId: retry.sentUserId,
+      messageId: retry.messageId,
+      name: `${retry.firstName} ${retry.lastName}`.trim(),
+      payloadRetryAttempted: true,
+      payloadRetrySuccess: true,
+      payloadRetryReturnedUserId: retry.sentUserId,
+      ...buildContactSendResultMeta(null, { countsAsContactAcquire: false, countsAsSendAttempt: true, failureOwner: 'send_card' }),
+    };
+  }
+
+  await deleteInvalidContactMessage(client, peer, retry.sent, normalizedPhone);
+
+  const verified = await verifyRecentContactSentWithTimeout(client, peer, normalizedPhone);
+  if (verified && isValidReturnedContactUserId(verified.userId)) {
+    logContactPayloadDiagnostic({
+      ...baseDiag,
+      returnedUserId: initial.sentUserId,
+      payloadUserIdZero: true,
+      payloadRetryAttempted: true,
+      payloadRetrySuccess: true,
+      payloadRetryReturnedUserId: verified.userId,
+      finalFailureOwner: 'send_card',
+      stage: 'retry_verify_in_group',
+    });
+    stats.recordSendResult(accountId, true);
+    return {
+      ok: true,
+      phone: verified.phone,
+      userId: verified.userId,
+      messageId: verified.messageId || retry.messageId,
+      name: verified.name,
+      payloadRetryAttempted: true,
+      payloadRetrySuccess: true,
+      payloadRetryReturnedUserId: verified.userId,
+      verifiedAfterPayloadRetry: true,
+      ...buildContactSendResultMeta(null, { countsAsContactAcquire: false, countsAsSendAttempt: true, failureOwner: 'send_card' }),
+    };
+  }
+
+  stats.recordSendResult(accountId, false);
+  return {
+    ok: false,
+    skipped: true,
+    phone: normalizedPhone,
+    reason: 'SENT_USER_ID_ZERO',
+    errorReason: 'CONTACT_PAYLOAD_USER_ID_ZERO',
+    protocolErrorReason: 'SENT_USER_ID_ZERO',
+    resolvedUserId,
+    returnedUserId: initial.sentUserId,
+    payloadUserIdZero: true,
+    payloadRetryAttempted: true,
+    payloadRetrySuccess: false,
+    payloadRetryReturnedUserId: retry.sentUserId,
+    qualifiesForTargetPayloadEvidence: true,
+    ...buildContactSendResultMeta('SENT_USER_ID_ZERO', {
+      countsAsContactAcquire: false,
+      countsAsSendAttempt: true,
+      failureOwner: 'send_payload',
+    }),
+  };
+}
+
+async function sendContactMTProto(client, peer, phoneNumber, accountConfig = {}, options = {}) {
+  const normalizedPhone = normalizePhoneNumber(phoneNumber);
+  const phoneContext = options.phoneContext || { strongCache: hasStrongPhoneResolutionCache(normalizedPhone) };
+  const pathDecision = getContactPathDecision(accountConfig, phoneContext);
+  const contactPathMode = phoneContext.strongCache ? 'cache' : (pathDecision.contactPathMode || 'unknown');
+
+  if (!canAccountAcquireContactForSend(accountConfig, phoneContext)) {
+    return {
+      ok: false,
+      skipped: true,
+      accountUnavailable: true,
+      phone: normalizedPhone,
+      reason: 'ACCOUNT_CONTACT_ACQUISITION_UNAVAILABLE',
+      ...buildContactSendResultMeta('ACCOUNT_CONTACT_ACQUISITION_UNAVAILABLE', {
+        countsAsContactAcquire: false,
+        countsAsSendAttempt: false,
+        failureOwner: 'account_or_pool',
+      }),
+    };
+  }
+
+  const skipResolve = shouldSkipResolveBeforeSend(accountConfig);
+  if (skipResolve) {
+    console.log(`[Contact] Account [${accountConfig.phone_number || accountConfig.id}] resolve restricted; skip ResolvePhone for ${normalizedPhone}`);
+  }
+
+  let resolvedUserObj = null;
+  let resolveErrorCode = null;
+  let resolveErrorMessage = null;
+  const resolveAttempted = !skipResolve && !phoneContext.strongCache;
+  if (resolveAttempted) {
+    const resolveResult = await resolveTelegramUserByPhone(client, normalizedPhone, accountConfig.id);
+    resolvedUserObj = resolveResult.user;
+    resolveErrorCode = resolveResult.errorCode;
+    resolveErrorMessage = resolveResult.errorMessage || null;
+  }
+  const clientDisconnected = resolveErrorCode === contactErrors.CONTACT_ERROR_CODES.RESOLVE_CLIENT_DISCONNECTED;
+
+  const importResult = await importTelegramContact(
+    client,
+    normalizedPhone,
+    resolvedUserObj,
+    accountConfig.id,
+  );
+  const telegramUser = importResult && importResult.user;
+  const importErrorCode = importResult && importResult.errorCode;
+  const importAttempted = true;
+
+  if (!telegramUser) {
+    // 断连是本地连接态 transient 问题，不应触发账号 recheck（否则会把好号往受限方向推）。
+    if (!skipResolve && !clientDisconnected) {
+      try {
+        require('./account-policy').scheduleRecheckAfterContactFailure(
+          accountConfig.id,
+          'send_resolve_import_fail',
+        );
+      } catch (_) {}
+    }
+    const softLimited = (importRetryCounter.get(accountConfig.id) || 0) >= IMPORT_RETRY_SOFT_LIMIT;
+    if (softLimited) {
+      protocolHealth.applyProtocolLimitToAccount(accountConfig.id, 'ACCOUNT_IMPORT_SOFT_LIMITED', 'import', null);
+    }
+    const reason = mapResolveImportFailureReason({
+      skipResolve,
+      resolvedUser: resolvedUserObj,
+      resolveErrorCode,
+      importErrorCode,
+      softLimited,
+    });
+    logContactAcquireAttempt({
+      taskId: options.taskId || null,
+      phone: normalizedPhone,
+      accountId: accountConfig.id,
+      accountPhone: accountConfig.phone_number,
+      contactPathMode,
+      resolveStatus: accountConfig.resolve_status,
+      importStatus: accountConfig.import_status,
+      sendStatus: accountConfig.send_status || accountConfig.health_status,
+      resolveAttempted,
+      importAttempted,
+      resolveErrorCode,
+      resolveErrorMessageShort: resolveErrorMessage,
+      importErrorCode,
+      hadResolvedUserId: !!extractTelegramUserId(resolvedUserObj),
+      hadImportedUserId: false,
+      finalAttemptReason: reason,
+      shouldLimitAccount: clientDisconnected ? false : !softLimited ? null : true,
+      limitSuppressedReason: clientDisconnected ? 'CLIENT_DISCONNECTED_NOT_ACCOUNT_LIMIT' : null,
+      contactAcquireAttempts: options.contactAcquireAttempts,
+      sendEffectiveAttempts: options.sendEffectiveAttempts,
+      ok: false,
+    });
+    return {
+      ok: false,
+      skipped: true,
+      accountUnavailable: softLimited,
+      phone: normalizedPhone,
+      reason,
+      resolveErrorCode,
+      resolveErrorMessage,
+      clientDisconnected,
+      importErrorCode,
+      ...buildContactSendResultMeta(reason, {
+        countsAsContactAcquire: !softLimited,
+        countsAsSendAttempt: false,
+        failureOwner: softLimited ? 'account_or_pool' : 'contact_acquisition',
+      }),
+    };
+  }
+
+  const resolvedUserId = extractTelegramUserId(telegramUser);
+  if (!resolvedUserId) {
+    logContactAcquireAttempt({
+      taskId: options.taskId || null,
+      phone: normalizedPhone,
+      accountId: accountConfig.id,
+      accountPhone: accountConfig.phone_number,
+      contactPathMode,
+      resolveStatus: accountConfig.resolve_status,
+      importStatus: accountConfig.import_status,
+      sendStatus: accountConfig.send_status || accountConfig.health_status,
+      resolveAttempted,
+      importAttempted,
+      resolveErrorCode,
+      importErrorCode,
+      hadResolvedUserId: !!extractTelegramUserId(resolvedUserObj),
+      hadImportedUserId: false,
+      finalAttemptReason: 'CONTACT_USER_ID_MISSING',
+      ok: false,
+    });
+    return {
+      ok: false,
+      skipped: true,
+      phone: normalizedPhone,
+      reason: 'CONTACT_USER_ID_MISSING',
+      ...buildContactSendResultMeta('CONTACT_USER_ID_MISSING', {
+        countsAsContactAcquire: true,
+        countsAsSendAttempt: false,
+        failureOwner: 'contact_acquisition',
+      }),
+    };
+  }
+
+  const cacheWrite = recordPhoneResolutionFromSendPath(normalizedPhone, telegramUser, {
+    accountId: accountConfig.id,
+    contactPathMode,
+  });
+  if (cacheWrite.written) {
+    logContactAcquireAttempt({
+      taskId: options.taskId || null,
+      phone: normalizedPhone,
+      accountId: accountConfig.id,
+      accountPhone: accountConfig.phone_number,
+      contactPathMode,
+      resolveStatus: accountConfig.resolve_status,
+      importStatus: accountConfig.import_status,
+      sendStatus: accountConfig.send_status || accountConfig.health_status,
+      resolveAttempted,
+      importAttempted,
+      resolveErrorCode,
+      importErrorCode,
+      hadResolvedUserId: !!extractTelegramUserId(resolvedUserObj),
+      hadImportedUserId: true,
+      finalAttemptReason: 'CONTACT_USER_RESOLVED',
+      ok: true,
+    });
+  }
+
+  // 方案A：传入结构化诊断上下文。import-restricted 账号会在 importTelegramContact 内跳过 ImportContacts，
+  // 此处据 import hard-limit 推断 importSkippedReason，便于解释 payload-zero 来源。
+  const importHardLimited = protocolHealth.isAccountLimitedFor(accountConfig, 'import').limited;
+  const diagContext = {
+    taskId: options.taskId || null,
+    contactPathMode,
+    resolveAttempted,
+    importAttempted,
+    importSkippedReason: importHardLimited ? 'IMPORT_HARD_LIMIT_SKIPPED' : null,
+    sendEffectiveAttempts: options.sendEffectiveAttempts,
+    contactAcquireAttempts: options.contactAcquireAttempts,
+  };
+  try {
+    return await executeContactCardSend(client, peer, normalizedPhone, telegramUser, resolvedUserId, accountConfig, diagContext);
   } catch (err) {
     const verified = await verifyRecentContactSentWithTimeout(client, peer, normalizedPhone);
-    if (verified) {
+    if (verified && isValidReturnedContactUserId(verified.userId)) {
       stats.recordSendResult(accountConfig.id, true);
-      return verified;
+      return {
+        ...verified,
+        ...buildContactSendResultMeta(null, { countsAsContactAcquire: false, countsAsSendAttempt: true, failureOwner: 'send_card' }),
+      };
     }
     stats.recordSendResult(accountConfig.id, false);
     throw err;
   }
-
-  const media = extractMessageMedia(sent);
-  const sentUserId = extractContactUserIdFromMedia(media);
-  console.log(`[Contact] Sent card phone:${normalizedPhone} name:${firstName} ${lastName} userId:${sentUserId}`.trim());
-  if (sentUserId === '0') {
-    if (sent && sent.id) {
-      try {
-        await client.deleteMessages(peer, [sent.id], { revoke: true });
-        console.warn(`[Contact] Deleted invalid userId:0 card phone:${normalizedPhone} messageId:${sent.id}`);
-      } catch (err) {
-        console.warn(`[Contact] Failed to delete invalid userId:0 card phone:${normalizedPhone}:`, err.message);
-      }
-    }
-    stats.recordSendResult(accountConfig.id, false);
-    return {
-      ok: false,
-      skipped: true,
-      phone: normalizedPhone,
-      reason: 'SENT_USER_ID_ZERO',
-    };
-  }
-  stats.recordSentSuccess(accountConfig.id);
-  stats.recordSendResult(accountConfig.id, true);
-
-  return {
-    ok: true,
-    phone: normalizedPhone,
-    userId: sentUserId,
-    messageId: extractMessageId(sent),
-    name: `${firstName} ${lastName}`.trim(),
-  };
 }
 
 function getRunningAccountEntries(options = {}) {
@@ -596,9 +1761,18 @@ function getRunningAccountEntries(options = {}) {
     WHERE status = 1 ${roleClause}
     ORDER BY id ASC
   `).all();
-  return accounts
+  let entries = accounts
     .map(account => ({ account, client: runningAccounts.get(account.id) }))
     .filter(entry => entry.client);
+
+  if (options.capability) {
+    const filtered = protocolHealth.filterLimitedAccounts(entries, options.capability);
+    if (options.logLimitFilter !== false) {
+      protocolHealth.logFilterStats(`getRunningAccountEntries:${options.capability}`, filtered.stats);
+    }
+    entries = filtered.entries;
+  }
+  return entries;
 }
 
 function parseJoinTarget(target) {
@@ -868,26 +2042,351 @@ function buildVerifiedContactResult(verified, account, attempts, extra = {}) {
   };
 }
 
-async function sendOneCardWithRotation(peerResolver, phoneNumber, accountEntries, startIndex = 0, unavailableAccountIds = new Set(), unavailableReasons = new Map(), maxAttemptsPerPhone = 10) {
-  const maxAttempts = Math.max(1, parseInt(maxAttemptsPerPhone) || 10);
+function bumpProtocolAttemptBuckets(state, accountId, result = {}) {
+  const reason = result.detailedError || result.reason || null;
+  if (result.countsAsContactAcquire) {
+    state.contactAcquireAttempts += 1;
+    state.contactAcquireAccountIds.push(accountId);
+  }
+  if (result.countsAsSendAttempt) {
+    state.sendEffectiveAttempts += 1;
+    state.sendAttemptAccountIds.push(accountId);
+  }
+  if (result.countsAsContactAcquire || result.countsAsSendAttempt) {
+    state.attemptedAccountIds.push(accountId);
+  }
+  if (reason) {
+    state.lastDetailedError = reason;
+    state.lastFailureOwner = result.failureOwner || classifyFinalFailureOwner({
+      lastDetailedError: reason,
+      contactAcquireAttempts: state.contactAcquireAttempts,
+      sendEffectiveAttempts: state.sendEffectiveAttempts,
+    });
+    state.detailedProtocolErrors.push({
+      accountId,
+      reason,
+      failureOwner: state.lastFailureOwner,
+    });
+  }
+}
+
+function buildRotationAttemptExtras(state) {
+  return {
+    effectiveAttempts: state.sendEffectiveAttempts,
+    sendEffectiveAttempts: state.sendEffectiveAttempts,
+    contactAcquireAttempts: state.contactAcquireAttempts,
+    scannedCandidates: state.scannedCandidates,
+    skippedLimitedCount: state.skippedLimitedCount,
+    skippedUnavailableCount: state.skippedUnavailableCount,
+    attemptedAccountIds: [...new Set(state.attemptedAccountIds)],
+    contactAcquireAccountIds: [...new Set(state.contactAcquireAccountIds)],
+    sendAttemptAccountIds: [...new Set(state.sendAttemptAccountIds)],
+    skippedAccountIds: [...new Set(state.skippedAccountIds)],
+    lastDetailedError: state.lastDetailedError || null,
+    detailedProtocolErrors: [...state.detailedProtocolErrors],
+    finalFailureOwner: state.lastFailureOwner || null,
+  };
+}
+
+async function sendOneCardWithRotation(
+  peerResolver,
+  phoneNumber,
+  accountEntries,
+  taskRotationState,
+  unavailableAccountIds = new Set(),
+  unavailableReasons = new Map(),
+  maxAttemptsPerPhone = 10,
+  taskUnavailableState = null,
+  maxContactAcquireAttemptsPerPhone = DEFAULT_MAX_CONTACT_ACQUIRE_ATTEMPTS_PER_PHONE,
+  taskId = null,
+  taskRerouteState = null,
+) {
+  // 方案B FLOOD 保护：task 级 reroute 计数（跨 phone 持久）。未传入时退化为单 phone 临时态。
+  const taskReroute = taskRerouteState || { taskRerouteCount: 0, accountRerouteCounts: new Map() };
+  const maxSendAttempts = Math.max(1, parseInt(maxAttemptsPerPhone) || 10);
+  const maxContactAcquireAttempts = Math.max(maxSendAttempts, parseInt(maxContactAcquireAttemptsPerPhone) || DEFAULT_MAX_CONTACT_ACQUIRE_ATTEMPTS_PER_PHONE);
   const attempts = [];
+  const attemptState = {
+    sendEffectiveAttempts: 0,
+    contactAcquireAttempts: 0,
+    scannedCandidates: 0,
+    skippedLimitedCount: 0,
+    skippedUnavailableCount: 0,
+    attemptedAccountIds: [],
+    contactAcquireAccountIds: [],
+    sendAttemptAccountIds: [],
+    skippedAccountIds: [],
+    detailedProtocolErrors: [],
+    lastDetailedError: null,
+    lastFailureOwner: null,
+    targetPayloadTracker: createTargetPayloadFailureTracker(TARGET_PAYLOAD_FAILURE_THRESHOLD),
+    reprioritizedForImportActive: false, // 方案B：本号码是否已做过 import-active 优先重排
+  };
+  const limitedReasonSummary = {};
   const normalizedPhone = normalizePhoneNumber(phoneNumber);
-  const orderedEntries = rotateAccountEntries(accountEntries, startIndex)
-    .filter(entry => !unavailableAccountIds.has(entry.account.id));
-  for (const entry of orderedEntries) {
-    if (attempts.length >= maxAttempts) break;
+  const phoneContext = { phone: normalizedPhone, strongCache: hasStrongPhoneResolutionCache(normalizedPhone) };
+
+  if (!taskRotationState || !taskRotationState.scopeKey) {
+    taskRotationState = protocolRotation.createTaskRotationState(
+      protocolRotation.createRotationScope({ chatId: '__inline__', capability: 'send_card' }),
+    );
+  }
+
+  const rot = protocolRotation.rotateAccountsByCursor(accountEntries, taskRotationState.scopeKey, taskRotationState);
+  const rotatedPool = rot.entries;
+  taskRotationState.rotationStartAccountId = rot.rotationStartAccountId;
+  const totalPool = rotatedPool.length;
+  const maxScans = totalPool > 0 ? totalPool + maxSendAttempts + maxContactAcquireAttempts : 0;
+  let availableCandidatesCount = 0;
+  let availableForContactPathResolveFirst = 0;
+  let oldAndContactPathAvailable = 0;
+  let importActivePoolSize = 0; // 方案D：当前在线候选池中 import-active 账号数
+  let importTrueActivePoolSize = 0; // 批次E：真 active (import_status='active') 池规模，用于动态阈值
+  const contactPathModeCounts = { cache: 0, resolve_first: 0, import_only: 0, blocked: 0 };
+  for (const entry of rotatedPool) {
+    if (!entry || !entry.account || !entry.client) continue;
+    const pathDecision = getContactPathDecision(entry.account, phoneContext);
+    contactPathModeCounts[pathDecision.contactPathMode] = (contactPathModeCounts[pathDecision.contactPathMode] || 0) + 1;
+    if (pathDecision.resolveAllowed && pathDecision.importAllowed) oldAndContactPathAvailable += 1;
+    if (pathDecision.contactPathMode === 'resolve_first' && pathDecision.resolveAllowed) {
+      availableForContactPathResolveFirst += 1;
+    }
+    if (isImportActiveAccount(entry.account)) {
+      importActivePoolSize += 1;
+      if (entry.account.import_status === 'active') importTrueActivePoolSize += 1;
+    }
+    if (!getPhoneOnlySendPrecheckSkip(entry.account, phoneContext, taskUnavailableState, unavailableAccountIds)) {
+      availableCandidatesCount += 1;
+    }
+  }
+
+  for (let scanIdx = 0; scanIdx < rotatedPool.length && attemptState.scannedCandidates < maxScans; scanIdx += 1) {
+    if (attemptState.sendEffectiveAttempts >= maxSendAttempts || attemptState.contactAcquireAttempts >= maxContactAcquireAttempts) break;
+
+    const entry = rotatedPool[scanIdx];
+    if (!entry || !entry.account) continue;
+    attemptState.scannedCandidates += 1;
+    protocolRotation.advanceTaskCursor(taskRotationState, entry.account.id);
+
     const { client, account } = entry;
+    if (!client) {
+      attemptState.skippedUnavailableCount += 1;
+      attemptState.skippedAccountIds.push(account.id);
+      attempts.push({
+        accountId: account.id,
+        phoneNumber: account.phone_number,
+        ok: false,
+        reason: 'OFFLINE',
+        counted: false,
+        skipKind: 'unavailable',
+      });
+      continue;
+    }
+
+    const precheck = getPhoneOnlySendPrecheckSkip(account, phoneContext, taskUnavailableState, unavailableAccountIds);
+    if (precheck) {
+      attempts.push({
+        accountId: account.id,
+        phoneNumber: account.phone_number,
+        ok: false,
+        reason: precheck.reason,
+        counted: false,
+        skipKind: precheck.kind,
+        contactPathMode: precheck.contactPathMode || null,
+        resolveAllowed: precheck.resolveAllowed,
+        importAllowed: precheck.importAllowed,
+      });
+      attemptState.skippedAccountIds.push(account.id);
+      bumpLimitedReasonSummary(limitedReasonSummary, precheck.reason);
+      if (precheck.kind === 'limited') attemptState.skippedLimitedCount += 1;
+      else attemptState.skippedUnavailableCount += 1;
+      continue;
+    }
+
     let peer = null;
     try {
       peer = await withTimeout(peerResolver(client), ACCOUNT_OPERATION_TIMEOUT_MS, 'PEER_RESOLVE');
-      const result = await withTimeout(sendContactMTProto(client, peer, phoneNumber, account), SEND_CONTACT_TIMEOUT_MS, 'SEND_CONTACT');
+
+      const result = await withTimeout(
+        sendContactMTProto(client, peer, phoneNumber, account, {
+          phoneContext,
+          taskId,
+          contactAcquireAttempts: attemptState.contactAcquireAttempts,
+          sendEffectiveAttempts: attemptState.sendEffectiveAttempts,
+        }),
+        SEND_CONTACT_TIMEOUT_MS,
+        'SEND_CONTACT',
+      );
+
+      const hardSkip = result.accountUnavailable || isHardLimitSkipReason(result.reason);
+      if (hardSkip) {
+        attemptState.skippedLimitedCount += 1;
+        attemptState.skippedAccountIds.push(account.id);
+        bumpLimitedReasonSummary(limitedReasonSummary, result.reason);
+        attempts.push({
+          accountId: account.id,
+          phoneNumber: account.phone_number,
+          ok: false,
+          reason: result.reason || null,
+          counted: false,
+          skipKind: 'limited',
+        });
+        unavailableAccountIds.add(account.id);
+        unavailableReasons.set(account.id, {
+          phone: account.phone_number,
+          reason: result.reason || 'ACCOUNT_UNAVAILABLE',
+          accountId: account.id,
+        });
+        if (result.reason === 'ACCOUNT_IMPORT_SOFT_LIMITED') {
+          protocolHealth.applyProtocolLimitToAccount(account.id, result.reason, 'import', taskUnavailableState);
+        } else if (isHardLimitSkipReason(result.reason)) {
+          protocolHealth.applyProtocolLimitToAccount(account.id, result.reason, 'send_card', taskUnavailableState);
+        }
+        continue;
+      }
+
+      if (!result.ok) {
+        bumpProtocolAttemptBuckets(attemptState, account.id, result);
+        const accountImportActive = isImportActiveAccount(account);
+        const targetPayloadHit = recordTargetPayloadEvidence(
+          attemptState.targetPayloadTracker,
+          account.id,
+          result,
+          accountImportActive,
+        );
+        // 方案B + FLOOD 保护：import-restricted 账号 resolve 出 user 但发卡回执 userId=0 时，
+        // 反应式把剩余候选中「未超额」的 import-active 发送号提前。受以下保护，避免打爆少数 import-active：
+        //   A per-task 上限 / B per-phone 一次 / C per-account 承接上限 / D import-active 池阈值。
+        // 仅做路由优先与日志/报表，不恢复旧 AND gate，不禁号、不改账号状态、不清 cooldown。
+        if (isQualifyingTargetPayloadZeroEvidence(result)
+            && !accountImportActive
+            && !attemptState.reprioritizedForImportActive) {
+          const rerouteLog = {
+            taskId: taskId || null,
+            phone: normalizedPhone,
+            accountId: account.id,
+            accountPhone: account.phone_number || null,
+            contactPathMode: getContactPathDecision(account, phoneContext).contactPathMode || null,
+            importStatus: account.import_status || null,
+            resolveStatus: account.resolve_status || null,
+            payloadReturnedUserId: result.returnedUserId != null ? result.returnedUserId : null,
+            resolvedUserId: result.resolvedUserId != null ? result.resolvedUserId : null,
+            importActivePoolSize,
+            importTrueActivePoolSize, // 批次E：真 active 池规模
+            effectiveAccountRerouteLimit: getEffectiveAccountRerouteLimit(importTrueActivePoolSize), // 批次E：当前 task 实际生效的 per-account 上限
+            taskRerouteCount: taskReroute.taskRerouteCount,
+            accountRerouteCount: null,
+            rerouteDecision: 'skipped',
+            rerouteSkipReason: null,
+          };
+          if (importActivePoolSize < MIN_IMPORT_ACTIVE_POOL_SIZE) {
+            // D：池太小，禁用主动 reroute（保留归因，不集中打少数账号）
+            rerouteLog.rerouteSkipReason = 'IMPORT_ACTIVE_POOL_TOO_SMALL';
+          } else if (taskReroute.taskRerouteCount >= IMPORT_ACTIVE_REROUTE_TASK_LIMIT) {
+            // A：达 per-task 上限
+            rerouteLog.rerouteSkipReason = 'IMPORT_ACTIVE_REROUTE_TASK_LIMIT_REACHED';
+          } else {
+            const tail = rotatedPool.slice(scanIdx + 1);
+            // 批次 D（D1+D5）：reroute 改为"sort + 只选 1 个 winner 提前"。
+            // 旧实现 bug：把全部 eligible 都计数 +1 + 全部提前 → rotation 头部仍按 id 升序 → 同一最低 id 账号
+            //   被反复命中（#397 423 被两次连用的根因），且承接计数虚高，limit 失效。
+            // 新实现：filter → 排序（D5: active>unknown → D1: 承接少>多 → random 打散同等次数）→ 取首位 winner，
+            //   仅把 winner 提前到 scanIdx+1，仅对 winner 计数 +1。配合 D2（默认 limit=1）保证每账号每任务承接 ≤1。
+            // 批次 E：动态阈值 — 当真 active 池极小时放宽 per-account 上限。
+            const effectiveAccountLimit = getEffectiveAccountRerouteLimit(importTrueActivePoolSize);
+            const eligibleAll = tail.filter(e => e && e.account && e.client
+              && isImportActiveAccount(e.account)
+              && (taskReroute.accountRerouteCounts.get(e.account.id) || 0) < effectiveAccountLimit);
+            if (eligibleAll.length === 0) {
+              const anyImportActive = tail.some(e => e && e.account && e.client && isImportActiveAccount(e.account));
+              // C：tail 中有 import-active 但都超额；或剩余池根本无 import-active
+              rerouteLog.rerouteSkipReason = anyImportActive
+                ? 'IMPORT_ACTIVE_ACCOUNT_REROUTE_LIMIT_REACHED'
+                : 'NO_IMPORT_ACTIVE_IN_REMAINING_POOL';
+            } else {
+              const sorted = eligibleAll.slice().sort((a, b) => {
+                // D5：真 active 优先于 unknown（试探中）。
+                const pa = a.account.import_status === 'active' ? 0 : 1;
+                const pb = b.account.import_status === 'active' ? 0 : 1;
+                if (pa !== pb) return pa - pb;
+                // D1：承接少的优先（任务内强制分散）。
+                const ca = taskReroute.accountRerouteCounts.get(a.account.id) || 0;
+                const cb = taskReroute.accountRerouteCounts.get(b.account.id) || 0;
+                if (ca !== cb) return ca - cb;
+                // 同优先级 + 同承接次数 → random 打散，避免 DB id 顺序依赖。
+                return Math.random() - 0.5;
+              });
+              const winner = sorted[0];
+              const winnerId = winner.account.id;
+              const head = rotatedPool.slice(0, scanIdx + 1);
+              const tailRest = tail.filter(e => !(e && e.account && e.account.id === winnerId));
+              rotatedPool.splice(0, rotatedPool.length, ...head, winner, ...tailRest);
+              attemptState.reprioritizedForImportActive = true; // B：本号码只切一次
+              taskReroute.taskRerouteCount += 1;                // A：累加 per-task
+              // C：仅对实际被提前的 winner 计数 +1（修复旧 bug：旧版对全部 eligible 计数 → 计数虚高 + limit 失效）。
+              taskReroute.accountRerouteCounts.set(
+                winnerId, (taskReroute.accountRerouteCounts.get(winnerId) || 0) + 1,
+              );
+              rerouteLog.rerouteDecision = 'applied';
+              rerouteLog.taskRerouteCount = taskReroute.taskRerouteCount;
+              rerouteLog.accountRerouteCount = `${winnerId}:${taskReroute.accountRerouteCounts.get(winnerId)}`;
+              rerouteLog.winnerAccountId = winnerId;
+              rerouteLog.winnerImportStatus = winner.account.import_status || null;
+              rerouteLog.eligiblePoolSize = eligibleAll.length;
+              rerouteLog.prioritizedCount = 1;
+            }
+          }
+          attemptState.rerouteDecision = rerouteLog.rerouteDecision;
+          attemptState.rerouteSkipReason = rerouteLog.rerouteSkipReason;
+          console.log(`[Contact] IMPORT_ACTIVE_REROUTE ${JSON.stringify(rerouteLog)}`);
+        }
+        if (targetPayloadHit.triggered) {
+          // 批次 B-fix：根据 tracker.poolImportCapabilityMissing 区分 skipKind/failureOwner，
+          // 但两种归因都走同一 early-stop 入口（buildTargetContactPayloadEarlyStopResult），
+          // 保证 rotation 立即停，不再继续对同号码用别的账号 InputMediaContact。
+          const poolMissing = !!targetPayloadHit.poolImportCapabilityMissing;
+          attempts.push({
+            accountId: account.id,
+            phoneNumber: account.phone_number,
+            ok: false,
+            reason: result.reason || 'SENT_USER_ID_ZERO',
+            counted: true,
+            skipKind: poolMissing ? 'pool_import_capability' : 'target_payload',
+            failureOwner: poolMissing ? 'pool_import_capability' : 'target_contact_payload',
+            resolvedUserId: result.resolvedUserId,
+            payloadRetryReturnedUserId: result.payloadRetryReturnedUserId,
+          });
+          return buildTargetContactPayloadEarlyStopResult({
+            normalizedPhone,
+            attemptState,
+            taskRotationState,
+            attempts,
+            account,
+            tracker: attemptState.targetPayloadTracker,
+          });
+        }
+      } else {
+        bumpProtocolAttemptBuckets(attemptState, account.id, {
+          ...result,
+          countsAsContactAcquire: false,
+          countsAsSendAttempt: true,
+        });
+      }
+
+      const operationalSkip = isOperationalAccountSkipReason(result.reason);
       attempts.push({
         accountId: account.id,
         phoneNumber: account.phone_number,
         ok: result.ok,
         reason: result.reason || null,
+        counted: result.countsAsSendAttempt && !operationalSkip,
+        skipKind: operationalSkip ? 'operational' : (result.countsAsContactAcquire ? 'contact_acquire' : 'send'),
+        failureOwner: result.failureOwner || null,
       });
+
       if (result.ok) {
+        stats.recordSendResult(account.id, true);
+        businessLog.count('PROTOCOL_SEND_SUCCESS', account.id, { phone: normalizedPhone });
         return {
           ok: true,
           phone: result.phone,
@@ -896,17 +2395,41 @@ async function sendOneCardWithRotation(peerResolver, phoneNumber, accountEntries
           userId: result.userId,
           messageId: result.messageId || null,
           attempts,
+          ...buildRotationAttemptExtras(attemptState),
         };
       }
+
       console.warn(`[Contact] Account [${account.phone_number}] skipped ${phoneNumber}: ${result.reason}`);
-      if (attempts.length >= maxAttempts) break;
+      stats.recordSendResult(account.id, false);
+      businessLog.count('PROTOCOL_SEND_FAILED', result.reason || 'UNKNOWN', { accountId: account.id });
+
+      if (operationalSkip) {
+        attemptState.skippedUnavailableCount += 1;
+        unavailableAccountIds.add(account.id);
+        unavailableReasons.set(account.id, {
+          phone: account.phone_number,
+          reason: result.reason || 'OPERATIONAL_SKIP',
+          accountId: account.id,
+        });
+      }
+
+      if (attemptState.sendEffectiveAttempts >= maxSendAttempts) break;
+      if (attemptState.contactAcquireAttempts >= maxContactAcquireAttempts) break;
     } catch (err) {
       const reason = err.seconds ? `FLOOD_WAIT_${err.seconds}s` : err.message;
+      bumpProtocolAttemptBuckets(attemptState, account.id, buildContactSendResultMeta(reason, {
+        countsAsContactAcquire: false,
+        countsAsSendAttempt: true,
+        failureOwner: 'send_card',
+      }));
       attempts.push({
         accountId: account.id,
         phoneNumber: account.phone_number,
         ok: false,
         reason,
+        counted: true,
+        skipKind: 'catch',
+        failureOwner: 'send_card',
       });
 
       if (isSendContactTimeoutError(err)) {
@@ -916,10 +2439,16 @@ async function sendOneCardWithRotation(peerResolver, phoneNumber, accountEntries
           if (verified) {
             attempts[attempts.length - 1].ok = true;
             attempts[attempts.length - 1].reason = 'SEND_CONTACT_TIMEOUT_VERIFIED_SENT';
-            return buildVerifiedContactResult(verified, account, attempts, { verifiedAfterTimeout: true });
+            return buildVerifiedContactResult(verified, account, attempts, {
+              verifiedAfterTimeout: true,
+              ...buildRotationAttemptExtras(attemptState),
+            });
           }
         }
-        // 10 秒没有确认时先延后处理，不马上换第二个协议号重发，避免 Telegram 延迟造成重复名片。
+        attemptState.sendEffectiveAttempts = Math.max(0, attemptState.sendEffectiveAttempts - 1);
+        if (attemptState.sendAttemptAccountIds[attemptState.sendAttemptAccountIds.length - 1] === account.id) {
+          attemptState.sendAttemptAccountIds.pop();
+        }
         unavailableAccountIds.add(account.id);
         console.warn(`[Contact] Account [${account.phone_number}] send timeout for ${normalizedPhone}; defer verify and continue next phone`);
         return {
@@ -930,61 +2459,170 @@ async function sendOneCardWithRotation(peerResolver, phoneNumber, accountEntries
           pendingAccountId: account.id,
           pendingAccountPhone: account.phone_number,
           attempts,
+          ...buildRotationAttemptExtras(attemptState),
           noFallback: true,
         };
       }
 
       if (isOperationTimeoutError(err)) {
+        attemptState.sendEffectiveAttempts = Math.max(0, attemptState.sendEffectiveAttempts - 1);
+        stats.recordSendResult(account.id, false);
+        markSendLimited(account, 'unknown', reason);
+        businessLog.count('PROTOCOL_SEND_TIMEOUT', reason || 'UNKNOWN', { accountId: account.id });
         const detected = await detectAndArchiveAfterTimeout(account, reason);
         unavailableAccountIds.add(account.id);
+        attemptState.skippedUnavailableCount += 1;
         const finalReason = detected.archived
           ? `5秒无响应，检测为${detected.category}，已归档：${detected.reason || reason}`
           : `5秒无响应，检测未确认限制：${detected.reason || reason}`;
         unavailableReasons.set(account.id, { phone: account.phone_number, reason: finalReason, accountId: account.id });
         console.warn(`[Contact] Account [${account.phone_number}] timeout, skip for rest of task: ${finalReason}`);
-        if (attempts.length >= maxAttempts) break;
         continue;
       }
 
-      // 不在群 / 无法访问群：跳过这个账号，不归档
       if (isAccountNotInGroupError(err)) {
+        attemptState.sendEffectiveAttempts = Math.max(0, attemptState.sendEffectiveAttempts - 1);
+        stats.recordSendResult(account.id, false);
         unavailableAccountIds.add(account.id);
+        attemptState.skippedUnavailableCount += 1;
         unavailableReasons.set(account.id, { phone: account.phone_number, reason, accountId: account.id });
         console.warn(`[Contact] Account [${account.phone_number}] not in group, skip for rest of task: ${reason}`);
-        if (attempts.length >= maxAttempts) break;
         continue;
       }
 
-      // 账号已断开 / 连接超时：跳过这个账号
       if (isAccountDisconnectedError(err)) {
+        attemptState.sendEffectiveAttempts = Math.max(0, attemptState.sendEffectiveAttempts - 1);
+        stats.recordSendResult(account.id, false);
         unavailableAccountIds.add(account.id);
+        attemptState.skippedUnavailableCount += 1;
         unavailableReasons.set(account.id, { phone: account.phone_number, reason: `连接断开: ${reason}`, accountId: account.id });
         console.warn(`[Contact] Account [${account.phone_number}] disconnected, skip: ${reason}`);
-        if (attempts.length >= maxAttempts) break;
         continue;
       }
 
-      // 限流 / 限制 / 封号：归档账号 + 跳过
       if (err.seconds || isTelegramRestrictionError(err)) {
+        attemptState.sendEffectiveAttempts = Math.max(0, attemptState.sendEffectiveAttempts - 1);
+        stats.recordSendResult(account.id, false);
+        markSendLimited(account, err.seconds ? 'flood' : 'restricted', reason);
+        businessLog.count('PROTOCOL_SEND_LIMITED', reason || 'UNKNOWN', { accountId: account.id });
+        protocolHealth.applyProtocolLimitToAccount(account.id, err, 'send_card', taskUnavailableState);
         unavailableAccountIds.add(account.id);
+        attemptState.skippedLimitedCount += 1;
+        attemptState.skippedAccountIds.push(account.id);
+        bumpLimitedReasonSummary(limitedReasonSummary, reason);
         unavailableReasons.set(account.id, { phone: account.phone_number, reason: `限制/限流: ${reason}`, accountId: account.id });
         console.warn(`[Contact] Account [${account.phone_number}] restricted while sending ${phoneNumber}: ${reason}`);
         await archiveRestrictedAccount(account, reason).catch(archiveErr => {
           console.error(`[Archive] Account [${account.phone_number}] restricted archive failed:`, archiveErr.message);
         });
-        if (attempts.length >= maxAttempts) break;
         continue;
       }
+
+      stats.recordSendResult(account.id, false);
+      businessLog.count('PROTOCOL_SEND_FAILED', reason || 'UNKNOWN', { accountId: account.id });
       console.warn(`[Contact] Account [${account.phone_number}] failed ${phoneNumber}:`, err.message);
-      if (attempts.length >= maxAttempts) break;
+      if (attemptState.sendEffectiveAttempts >= maxSendAttempts) break;
+      if (attemptState.contactAcquireAttempts >= maxContactAcquireAttempts) break;
     }
+  }
+
+  let limitReason = attemptState.lastDetailedError || 'ALL_ACCOUNTS_FAILED';
+  let summaryReason = limitReason;
+  if (attemptState.targetPayloadTracker && attemptState.targetPayloadTracker.triggered) {
+    limitReason = 'SENT_USER_ID_ZERO';
+    summaryReason = 'CONTACT_PAYLOAD_USER_ID_ZERO';
+    attemptState.lastFailureOwner = 'target_contact_payload';
+  } else if (attemptState.targetPayloadTracker && attemptState.targetPayloadTracker.poolImportCapabilityMissing) {
+    // 方案C：payload-zero 达阈值但样本全是 import-restricted/skip 账号 → pool import 能力缺失，
+    // 不归因为目标号码 payload 问题。仅用于落库/报表/日志，不禁号、不清 cooldown、不改账号状态。
+    limitReason = 'POOL_IMPORT_CAPABILITY_MISSING';
+    summaryReason = 'POOL_IMPORT_CAPABILITY_MISSING';
+    attemptState.lastFailureOwner = 'pool_import_capability';
+  } else if (attemptState.sendEffectiveAttempts >= maxSendAttempts) {
+    limitReason = attemptState.lastDetailedError || 'PROTOCOL_SEND_ATTEMPT_LIMIT_REACHED';
+    summaryReason = 'PROTOCOL_SEND_ATTEMPT_LIMIT_REACHED';
+  } else if (attemptState.contactAcquireAttempts >= maxContactAcquireAttempts) {
+    // lastDetailedError='UNKNOWN' 时 truthy 但无意义，应回退到 PROTOCOL_CONTACT_ACQUIRE_EXHAUSTED，
+    // 避免 protocol_error_reason 落成 UNKNOWN 存入 DB。
+    limitReason = (attemptState.lastDetailedError && attemptState.lastDetailedError !== 'UNKNOWN')
+      ? attemptState.lastDetailedError : 'PROTOCOL_CONTACT_ACQUIRE_EXHAUSTED';
+    summaryReason = 'PROTOCOL_CONTACT_ACQUIRE_EXHAUSTED';
+  } else if (attemptState.contactAcquireAttempts > 0 && attemptState.sendEffectiveAttempts === 0) {
+    limitReason = (attemptState.lastDetailedError && attemptState.lastDetailedError !== 'UNKNOWN')
+      ? attemptState.lastDetailedError : 'PROTOCOL_CONTACT_ACQUIRE_EXHAUSTED';
+    summaryReason = 'PROTOCOL_CONTACT_ACQUIRE_EXHAUSTED';
+  } else if (attemptState.sendEffectiveAttempts === 0 && attemptState.skippedLimitedCount > 0) {
+    limitReason = 'NO_AVAILABLE_HEALTHY_PROTOCOL_ACCOUNT';
+    summaryReason = limitReason;
+  } else if (attemptState.sendEffectiveAttempts === 0 && totalPool === 0) {
+    limitReason = 'NO_AVAILABLE_PROTOCOL_ACCOUNT_FOR_SEND_CARD';
+    summaryReason = limitReason;
+  } else if (attemptState.sendEffectiveAttempts > 0) {
+    summaryReason = 'PROTOCOL_SEND_ATTEMPT_LIMIT_REACHED';
+    if (!attemptState.lastDetailedError) limitReason = summaryReason;
+  }
+
+  const finalFailureOwner = attemptState.lastFailureOwner || classifyFinalFailureOwner({
+    lastDetailedError: limitReason,
+    contactAcquireAttempts: attemptState.contactAcquireAttempts,
+    sendEffectiveAttempts: attemptState.sendEffectiveAttempts,
+    targetPayloadFailureEarlyStop: attemptState.targetPayloadTracker && attemptState.targetPayloadTracker.triggered,
+  });
+
+  const logPayload = {
+    phone: normalizedPhone,
+    scopeKey: taskRotationState.scopeKey,
+    maxAttemptsPerPhone: maxSendAttempts,
+    maxContactAcquireAttemptsPerPhone: maxContactAcquireAttempts,
+    effectiveAttempts: attemptState.sendEffectiveAttempts,
+    sendEffectiveAttempts: attemptState.sendEffectiveAttempts,
+    contactAcquireAttempts: attemptState.contactAcquireAttempts,
+    scannedCandidates: attemptState.scannedCandidates,
+    skippedLimitedCount: attemptState.skippedLimitedCount,
+    skippedUnavailableCount: attemptState.skippedUnavailableCount,
+    availableCandidatesCount,
+    totalPool,
+    attemptedAccountIds: [...new Set(attemptState.attemptedAccountIds)],
+    contactAcquireAccountIds: [...new Set(attemptState.contactAcquireAccountIds)],
+    sendAttemptAccountIds: [...new Set(attemptState.sendAttemptAccountIds)],
+    skippedAccountIds: [...new Set(attemptState.skippedAccountIds)],
+    limitedReasonSummary,
+    lastDetailedError: attemptState.lastDetailedError,
+    detailedProtocolErrors: attemptState.detailedProtocolErrors,
+    finalFailureOwner,
+    targetPayloadFailureThreshold: TARGET_PAYLOAD_FAILURE_THRESHOLD,
+    targetPayloadFailureCount: attemptState.targetPayloadTracker ? attemptState.targetPayloadTracker.samples.length : 0,
+    targetPayloadFailureEarlyStop: !!(attemptState.targetPayloadTracker && attemptState.targetPayloadTracker.triggered),
+    targetPayloadResolvedUserId: attemptState.targetPayloadTracker && attemptState.targetPayloadTracker.canonicalUserId,
+    rotationStartAccountId: taskRotationState.rotationStartAccountId,
+    rotationEndAccountId: taskRotationState.rotationEndAccountId,
+    cursorPersistedAccountId: taskRotationState.cursorPersistedAccountId || null,
+    contactPathGate: 'resolve_first',
+    contactPathModeCounts,
+    availableForContactPathResolveFirst,
+    oldAndContactPathAvailable,
+  };
+
+  if (summaryReason.includes('LIMIT') || summaryReason.includes('EXHAUSTED') || summaryReason === 'NO_AVAILABLE_HEALTHY_PROTOCOL_ACCOUNT') {
+    console.warn(`[ProtocolLimit] ${summaryReason} ${JSON.stringify(logPayload)}`);
   }
 
   return {
     ok: false,
     phone: normalizedPhone,
-    reason: attempts.length >= maxAttempts ? 'ACCOUNT_ATTEMPT_LIMIT_REACHED' : (attempts.length ? 'ALL_ACCOUNTS_FAILED' : 'NO_RUNNING_ACCOUNTS'),
+    reason: summaryReason,
+    protocolErrorReason: limitReason,
+    errorReason: summaryReason,
+    targetPayloadFailureEarlyStop: !!(attemptState.targetPayloadTracker && attemptState.targetPayloadTracker.triggered),
+    ...buildRotationAttemptExtras(attemptState),
+    availableCandidatesCount,
+    totalPool,
     attempts,
+    limitedReasonSummary,
+    scopeKey: taskRotationState.scopeKey,
+    rotationStartAccountId: taskRotationState.rotationStartAccountId,
+    rotationEndAccountId: taskRotationState.rotationEndAccountId,
+    cursorPersistedAccountId: taskRotationState.cursorPersistedAccountId || null,
   };
 }
 
@@ -1007,9 +2645,12 @@ async function verifyPendingContact(peerResolver, pending, accountEntries) {
   }
 }
 
-async function retryPendingContactWithSecondAccount(peerResolver, pending, accountEntries, startIndex, unavailableAccountIds = new Set(), unavailableReasons = new Map()) {
+async function retryPendingContactWithSecondAccount(peerResolver, pending, accountEntries, taskRotationState, unavailableAccountIds = new Set(), unavailableReasons = new Map()) {
   const attempts = pending.attempts || [];
-  const orderedEntries = rotateAccountEntries(accountEntries, startIndex)
+  const scopeKey = (taskRotationState && taskRotationState.scopeKey)
+    || protocolRotation.createRotationScope({ chatId: '__retry__', capability: 'send_card' });
+  const rot = protocolRotation.rotateAccountsByCursor(accountEntries, scopeKey, taskRotationState || null);
+  const orderedEntries = rot.entries
     .filter(entry => entry.account && entry.account.id !== pending.pendingAccountId && !unavailableAccountIds.has(entry.account.id));
   const entry = orderedEntries[0];
   if (!entry) {
@@ -1134,6 +2775,21 @@ async function sendCardsToPeer(peerResolver, numbers, options = {}) {
   }
   console.log(`[AccountManager] cardsPerAccount(group only) = ${cardsPerAccount} for chat ${options.chatId || 'global'}`);
   console.log(`[AccountManager] maxAttemptsPerPhone(group only) = ${maxAttemptsPerPhone} for chat ${options.chatId || 'global'}`);
+
+  const rotationPool = accountEntries;
+  const onlineBeforeHealth = rotationPool.length;
+  const limitFiltered = protocolHealth.filterLimitedAccounts(rotationPool, 'send_card');
+  protocolHealth.logFilterStats(`sendCardsToPeer chat=${options.chatId || 'global'}`, limitFiltered.stats);
+  const beforeContactGate = limitFiltered.entries.length;
+  const availableForSend = limitFiltered.entries.filter(entry => canAccountAcquireContactForSend(entry.account, { strongCache: false }));
+  if (beforeContactGate > availableForSend.length) {
+    console.log(
+      `[ProtocolLimit] sendCardsToPeer contact-acquisition gate: send_card_ok=${beforeContactGate} `
+      + `with_resolve_import_path=${availableForSend.length}`,
+    );
+  }
+  accountEntries = rotationPool;
+
   const delayMs = Number(options.delayMs || (accountEntries[0] && accountEntries[0].account.send_delay_ms) || 1500);
   const uniqueNumbers = parsePhoneNumbers(String(numbers.join ? numbers.join('\n') : numbers));
 
@@ -1153,9 +2809,17 @@ async function sendCardsToPeer(peerResolver, numbers, options = {}) {
     itemIds.set(normalizePhoneNumber(phone), itemId);
   }
 
-  if (!accountEntries.length) {
+  if (!availableForSend.length) {
+    const failReason = onlineBeforeHealth > 0
+      ? (limitFiltered.stats.skippedLimited > 0 ? 'NO_AVAILABLE_HEALTHY_PROTOCOL_ACCOUNT' : 'NO_AVAILABLE_PROTOCOL_ACCOUNT_FOR_SEND_CARD')
+      : 'NO_RUNNING_ACCOUNTS';
     for (const phone of uniqueNumbers) {
-      taskTracker.updateItem(itemIds.get(phone), { status: 'failed', errorReason: 'NO_RUNNING_ACCOUNTS' });
+      taskTracker.updateItem(itemIds.get(phone), {
+        status: 'failed',
+        errorReason: failReason,
+        protocolErrorReason: failReason,
+        fallbackStage: 'protocol_capacity_exhausted',
+      });
     }
     if (!options.deferFinish) {
       taskTracker.finishTask(taskId);
@@ -1166,13 +2830,20 @@ async function sendCardsToPeer(peerResolver, numbers, options = {}) {
       successCount: 0,
       failCount: uniqueNumbers.length,
       skippedCount: uniqueNumbers.length,
-      results: uniqueNumbers.map(phone => ({ ok: false, phone: normalizePhoneNumber(phone), reason: 'NO_RUNNING_ACCOUNTS', attempts: [] })),
+      results: uniqueNumbers.map(phone => ({
+        ok: false,
+        phone: normalizePhoneNumber(phone),
+        reason: failReason,
+        attempts: [],
+      })),
     };
   }
 
-  if (accountEntries.length < uniqueNumbers.length) {
-    taskTracker.finishTask(taskId, 'failed');
-    throw new Error(`协议号连线中，目前可用发卡协议号 ${accountEntries.length} 个，本次任务 ${uniqueNumbers.length} 个号码。为避免同一发卡号重复发卡，请等待连线完成后重试。`);
+  if (availableForSend.length < uniqueNumbers.length) {
+    console.warn(
+      `[ProtocolLimit] availableForSend(${availableForSend.length}) < task numbers(${uniqueNumbers.length}); `
+      + `rotationPool=${rotationPool.length} (skipped limited accounts do not consume effectiveAttempts)`,
+    );
   }
 
   if (uniqueNumbers.length > maxNumbers) {
@@ -1180,15 +2851,45 @@ async function sendCardsToPeer(peerResolver, numbers, options = {}) {
     throw new Error(`本次最多只能处理 ${maxNumbers} 个号码，请减少后重试。`);
   }
 
+  // Readiness gate（零消耗：仅看历史 + cooldown + 配额，不发 API）
+  try {
+    const ready = getPhoneResolver().getResolverReadiness();
+    const minReady = settings.getNumber('readiness_min_healthy_resolvers', 5);
+    const blockWhenShort = settings.getBool('readiness_block_when_short', false);
+    if (ready.usable < minReady) {
+      const tip = `[Readiness] 可用 resolver(${ready.usable}) < 期望(${minReady})；healthy=${ready.healthy} observing=${ready.observing} unknown=${ready.unknown} isolated=${ready.isolated} cooldown=${ready.cooldown}`;
+      if (blockWhenShort) {
+        taskTracker.finishTask(taskId, 'failed');
+        throw new Error(`${tip}；任务被阻挡（可在后台设置中关闭硬阻挡）`);
+      }
+      console.warn(tip);
+      businessLog.count('READINESS_LOW', 'resolver_pool', ready);
+    } else {
+      console.log(`[Readiness] resolver 池：healthy=${ready.healthy} observing=${ready.observing} unknown=${ready.unknown} isolated=${ready.isolated} cooldown=${ready.cooldown}`);
+    }
+  } catch (e) {
+    console.warn('[Readiness] gate check failed:', e.message);
+  }
+
   const results = [];
   const duplicateGuard = options.duplicateGuard || null;
   const onDuplicateContact = typeof options.onDuplicateContact === 'function' ? options.onDuplicateContact : null;
+  const taskUnavailableState = protocolHealth.createTaskUnavailableState();
   const unavailableAccountIds = new Set();
   const unavailableReasons = new Map(); // accountId -> { phone, reason }
-  const cursorKey = String(options.chatId || '__global');
-  // 从上次任务结束的位置继续，实现跨任务真正循环
-  const savedCursor = senderRotationCursor.get(cursorKey) || 0;
-  let currentStartIndex = savedCursor % accountEntries.length;
+  const sendRotationScopeKey = protocolRotation.createRotationScope({
+    chatId: options.chatId || '__global',
+    capability: 'send_card',
+  });
+  const taskRotationState = protocolRotation.createTaskRotationState(sendRotationScopeKey);
+  // 方案B FLOOD 保护：task 级 reroute 计数器，跨 phone 持久（per-task 上限 A / per-account 承接 C）。
+  const taskRerouteState = { taskRerouteCount: 0, accountRerouteCounts: new Map() };
+  const poolRotatedOnce = protocolRotation.rotateAccountsByCursor(accountEntries, sendRotationScopeKey, taskRotationState);
+  accountEntries = poolRotatedOnce.entries;
+  console.log(
+    `[ProtocolRotation] task=${taskId || 'pending'} scope=${sendRotationScopeKey} pool=${poolRotatedOnce.poolSize} `
+    + `startAccountId=${poolRotatedOnce.rotationStartAccountId} lastLoaded=${poolRotatedOnce.lastLoadedAccountId}`,
+  );
   let successInCurrentBatch = 0;
   let cancelled = false;
 
@@ -1229,13 +2930,21 @@ async function sendCardsToPeer(peerResolver, numbers, options = {}) {
       peerResolver,
       uniqueNumbers[i],
       accountEntries,
-      currentStartIndex,
+      taskRotationState,
       unavailableAccountIds,
       unavailableReasons,
-      maxAttemptsPerPhone
+      maxAttemptsPerPhone,
+      taskUnavailableState,
+      DEFAULT_MAX_CONTACT_ACQUIRE_ATTEMPTS_PER_PHONE,
+      taskId,
+      taskRerouteState,
     );
     results.push(result);
     await rememberDeliveredResult(result, uniqueNumbers[i]);
+    if (result.rotationEndAccountId != null) {
+      protocolRotation.advanceTaskCursor(taskRotationState, result.rotationEndAccountId);
+    }
+
     const sentIndex = result.ok ? findAccountEntryIndex(accountEntries, result.accountId) : -1;
     const sentAccount = sentIndex >= 0 ? accountEntries[sentIndex].account : null;
 
@@ -1243,17 +2952,23 @@ async function sendCardsToPeer(peerResolver, numbers, options = {}) {
       successInCurrentBatch++;
       console.log(`[Contact] Batch success ${successInCurrentBatch}/${cardsPerAccount}; actual [${result.accountPhone}]`);
       if (successInCurrentBatch >= cardsPerAccount) {
-        currentStartIndex = nextAvailableStartIndex(accountEntries, sentIndex, unavailableAccountIds);
+        const nextIdx = nextAvailableStartIndex(accountEntries, sentIndex, unavailableAccountIds);
+        const nextAccount = accountEntries[nextIdx] && accountEntries[nextIdx].account;
+        if (nextAccount) protocolRotation.advanceTaskCursor(taskRotationState, nextAccount.id);
         successInCurrentBatch = 0;
-        const nextAccount = accountEntries[currentStartIndex] && accountEntries[currentStartIndex].account;
         console.log(`[Contact] Switched preferred sender to account [${nextAccount ? nextAccount.phone_number : 'unknown'}] after ${cardsPerAccount} successful cards`);
       }
     } else {
-      const previousAccount = sentAccount || (accountEntries[currentStartIndex] && accountEntries[currentStartIndex].account);
-      currentStartIndex = nextAvailableStartIndex(accountEntries, currentStartIndex, unavailableAccountIds);
+      const nextIdx = nextAvailableStartIndex(
+        accountEntries,
+        findAccountEntryIndex(accountEntries, taskRotationState.lastAccountId),
+        unavailableAccountIds,
+      );
+      const nextAccount = accountEntries[nextIdx] && accountEntries[nextIdx].account;
+      if (nextAccount) protocolRotation.advanceTaskCursor(taskRotationState, nextAccount.id);
       successInCurrentBatch = 0;
-      const nextAccount = accountEntries[currentStartIndex] && accountEntries[currentStartIndex].account;
-      console.log(`[Contact] Preferred account [${previousAccount ? previousAccount.phone_number : 'unknown'}] did not send current phone; next phone starts with [${nextAccount ? nextAccount.phone_number : 'unknown'}]`);
+      const previousAccount = sentAccount || (accountEntries.find(e => e.account && e.account.id === taskRotationState.lastAccountId) || {}).account;
+      console.log(`[Contact] Preferred account [${previousAccount ? previousAccount.phone_number : 'unknown'}] did not send current phone; next phone continues near [${nextAccount ? nextAccount.phone_number : 'unknown'}]`);
     }
     if (i < uniqueNumbers.length - 1) {
       await sleep(delayMs);
@@ -1288,7 +3003,7 @@ async function sendCardsToPeer(peerResolver, numbers, options = {}) {
         peerResolver,
         results[index],
         accountEntries,
-        currentStartIndex,
+        taskRotationState,
         unavailableAccountIds,
         unavailableReasons
       );
@@ -1296,7 +3011,10 @@ async function sendCardsToPeer(peerResolver, numbers, options = {}) {
       await rememberDeliveredResult(retried, retried.phone);
       const retriedIndex = retried.ok ? findAccountEntryIndex(accountEntries, retried.accountId) : -1;
       if (retried.ok && retriedIndex >= 0) {
-        currentStartIndex = nextAvailableStartIndex(accountEntries, retriedIndex, unavailableAccountIds);
+        const nextAccount = accountEntries[nextAvailableStartIndex(accountEntries, retriedIndex, unavailableAccountIds)];
+        if (nextAccount && nextAccount.account) {
+          protocolRotation.advanceTaskCursor(taskRotationState, nextAccount.account.id);
+        }
       }
       if (index < pendingIndexes[pendingIndexes.length - 1]) {
         await sleep(delayMs);
@@ -1304,8 +3022,14 @@ async function sendCardsToPeer(peerResolver, numbers, options = {}) {
     }
   }
 
-  // 保存本次任务结束时的账号位置，供下次任务接续
-  senderRotationCursor.set(cursorKey, currentStartIndex);
+  const persistedId = protocolRotation.persistTaskRotation(taskRotationState, {
+    poolHash: taskRotationState.poolHash || poolRotatedOnce.poolHash,
+    poolSize: taskRotationState.poolSize || poolRotatedOnce.poolSize,
+  });
+  console.log(
+    `[ProtocolRotation] task=${taskId} persisted scope=${sendRotationScopeKey} lastAccountId=${persistedId} `
+    + `rotationEnd=${taskRotationState.rotationEndAccountId}`,
+  );
 
   const successCount = results.filter(r => r.ok).length;
   const failCount = results.length - successCount;
@@ -1316,16 +3040,39 @@ async function sendCardsToPeer(peerResolver, numbers, options = {}) {
     const itemId = itemIds.get(r.phone);
     if (!itemId) continue;
     const itemStatus = r.ok ? 'success' : (r.skipped || r.cancelled ? 'skipped' : 'failed');
+    const mapped = mapProtocolItemFailureFields(r);
+    const lastAttempt = r.attempts && r.attempts.length ? r.attempts[r.attempts.length - 1] : null;
+    const itemAccountId = r.accountId || (lastAttempt && lastAttempt.accountId) || null;
+    const shouldLogLimit = !r.ok && (
+      String(mapped.errorReason).includes('LIMIT')
+      || String(mapped.errorReason).includes('EXHAUSTED')
+      || mapped.errorReason === 'NO_AVAILABLE_HEALTHY_PROTOCOL_ACCOUNT'
+    );
     taskTracker.updateItem(itemId, {
       status: itemStatus,
-      accountId: r.accountId || null,
-        senderType: r.accountId ? 'account' : null,
-        senderId: r.accountId || null,
-        senderName: r.accountPhone || null,
+      accountId: itemAccountId,
+      senderType: itemAccountId ? 'account' : null,
+      senderId: itemAccountId,
+      senderName: r.accountPhone || (lastAttempt && lastAttempt.phoneNumber) || null,
       userId: r.userId || null,
       telegramMessageId: r.messageId || null,
-      errorReason: r.ok ? null : (r.reason || (r.attempts && r.attempts[0] && r.attempts[0].reason) || 'UNKNOWN'),
+      errorReason: mapped.errorReason,
+      protocolErrorReason: mapped.protocolErrorReason,
+      fallbackStage: mapped.fallbackStage,
     });
+    if (shouldLogLimit) {
+      console.warn(`[ProtocolLimit] task=${taskId} phone=${r.phone} summary=${mapped.errorReason} detail=${mapped.protocolErrorReason} `
+        + `finalFailureOwner=${mapped.finalFailureOwner} `
+        + `sendEffectiveAttempts=${r.sendEffectiveAttempts ?? r.effectiveAttempts ?? '?'} `
+        + `contactAcquireAttempts=${r.contactAcquireAttempts ?? '?'} scannedCandidates=${r.scannedCandidates ?? '?'} `
+        + `skippedLimitedCount=${r.skippedLimitedCount ?? '?'} skippedUnavailableCount=${r.skippedUnavailableCount ?? '?'} `
+        + `attemptedAccountIds=${JSON.stringify(r.attemptedAccountIds || [])} `
+        + `contactAcquireAccountIds=${JSON.stringify(r.contactAcquireAccountIds || [])} `
+        + `sendAttemptAccountIds=${JSON.stringify(r.sendAttemptAccountIds || [])} `
+        + `skippedAccountIds=${JSON.stringify(r.skippedAccountIds || [])} `
+        + `lastDetailedError=${r.lastDetailedError || ''} `
+        + `detailedProtocolErrors=${JSON.stringify(r.detailedProtocolErrors || [])}`);
+    }
   }
   const finalStatus = cancelled || taskTracker.isTaskCancelled(taskId) ? 'cancelled' : 'done';
   if (!options.deferFinish) {
@@ -1577,6 +3324,7 @@ async function startAccount(accountConfig) {
       lastError: 'session 解析失败',
       updatedAt: new Date().toISOString(),
     });
+    runtimeMetrics.recordAccountStartFailure(accountConfig.id, accountConfig.phone_number, new Error('session 解析失败'));
     return;
   }
 
@@ -1621,6 +3369,7 @@ async function startAccount(accountConfig) {
       lastError: err.message || String(err),
       updatedAt: new Date().toISOString(),
     });
+    runtimeMetrics.recordAccountStartFailure(accountConfig.id, accountConfig.phone_number, err);
     return;
   }
 
@@ -1633,6 +3382,7 @@ async function startAccount(accountConfig) {
     updatedAt: new Date().toISOString(),
   });
   console.log(`[AccountManager] Account [${accountConfig.phone_number}] sender ready (Bot handles incoming messages)`);
+  runtimeMetrics.recordAccountStartSuccess(accountConfig.id, accountConfig.phone_number);
 }
 
 // ── Scan session directory & auto-import ───────────────────────────────────
@@ -1683,12 +3433,14 @@ function scanAndImportSessions() {
 async function startAllAccounts() {
   scanAndImportSessions();
   const accounts = db.prepare('SELECT * FROM accounts WHERE status = 1').all();
+  runtimeMetrics.markStartupBegin(accounts.length);
   console.log(`[AccountManager] Starting ${accounts.length} accounts with concurrency ${START_ACCOUNT_CONCURRENCY}`);
   await runWithConcurrency(accounts, START_ACCOUNT_CONCURRENCY, async acc => {
     await startAccount(acc).catch(e =>
       console.error(`[AccountManager] startAccount #${acc.id} error:`, e.message)
     );
   });
+  runtimeMetrics.markStartupComplete();
   console.log(`[AccountManager] Account startup complete: ${runningAccounts.size}/${accounts.length} connected`);
   await notifyGroupsProtocolReady(runningAccounts.size, accounts.length);
 

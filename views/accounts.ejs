@@ -65,6 +65,9 @@
               style="<%= filterRole === 'resolver' ? '' : 'background:#dbeafe;color:#1e40af;border-color:#93c5fd' %>">解析号</button>
             <button onclick="filterByRole('both')"
               class="btn btn-sm <%= filterRole === 'both' ? 'btn-primary' : 'btn-secondary' %>">通用</button>
+            <button onclick="filterByRole('auto')"
+              class="btn btn-sm <%= filterRole === 'auto' ? 'btn-primary' : 'btn-secondary' %>"
+              style="<%= filterRole === 'auto' ? '' : 'background:#e0f2fe;color:#0369a1;border-color:#7dd3fc' %>">自动</button>
           </div>
           <div style="display:flex;gap:6px;align-items:center;flex:1;min-width:260px">
             <input type="text" id="account-search" class="form-control"
@@ -97,6 +100,7 @@
               <div class="batch-menu-item batch-menu-warn" onclick="closeBatchMenu();batchCheckAccounts()">检测健康</div>
               <div class="batch-menu-sep"></div>
               <div class="batch-menu-section">角色</div>
+              <div class="batch-menu-item" onclick="closeBatchMenu();batchSetRole('auto')">设为自动</div>
               <div class="batch-menu-item" onclick="closeBatchMenu();batchSetRole('resolver')">设为解析号</div>
               <div class="batch-menu-item" onclick="closeBatchMenu();batchSetRole('sender')">设为发卡号</div>
               <div class="batch-menu-item" onclick="closeBatchMenu();batchSetRole('both')">设为通用</div>
@@ -123,8 +127,10 @@
                   <th>手机号</th>
                   <th>账号名称</th>
                   <th>角色</th>
-                  <th title="ResolvePhone / ImportContacts 能力" style="cursor:help">解析能力</th>
-                  <th title="sendContact 发名片能力" style="cursor:help">发卡能力</th>
+                  <th title="ResolvePhone API 能力状态。⚠️ 此字段反映账号自身能力，不代表对当前号码批次一定能发卡成功；实际结果请查看右侧「真实可发卡」列" style="cursor:help">解析能力 ⚠️</th>
+                  <th title="ImportContacts 导入联系人能力状态。⚠️ 此字段反映账号自身能力，绝大多数账号此项为 restricted，不影响 resolve-first 主路径" style="cursor:help">导入能力 ⚠️</th>
+                  <th title="sendContact 发名片能力状态。⚠️ 此字段反映账号自身能力，不代表对当前号码批次一定能发卡成功" style="cursor:help">发卡能力 ⚠️</th>
+                  <th title="基于最近真实 send_task_items 任务结果统计的 phone-only 可发卡能力。解析能力正常 ≠ 真实可发卡；结果同时受号码批次质量影响。" style="cursor:help">真实可发卡</th>
                   <th>所属群组</th>
                   <th title="账号发送间隔ms；接单数量由群组管理决定" style="cursor:help">发送参数</th>
                   <th>启用</th>
@@ -135,10 +141,10 @@
               <tbody>
                 <% if (accounts.length === 0) { %>
                   <tr class="empty-row">
-                    <td colspan="12">暂无账号，请使用正常登入、批量导入或扫描导入添加账号</td>
+                    <td colspan="14">暂无账号，请使用正常登入、批量导入或扫描导入添加账号</td>
                   </tr>
                 <% } %>
-                <% function abilityCellHtml(ab, st, lastError) {
+                <% function abilityCellHtml(ab, st, lastError, cooldown, hourUsed) {
                      var stateBadge = {
                        active:     'badge-on',
                        weak:       'badge-warn',
@@ -153,26 +159,34 @@
                        html += ' title="' + String(lastError).replace(/"/g, '&quot;') + '" style="cursor:help"';
                      }
                      html += '>' + ab.label + '</span>';
-                     // 显示成功率
+                     // 成功率优先用最近样本，但次数显示总次数，避免最近 100 窗口看起来像停止统计。
                      if (st && st.recentSampleSize >= 5) {
                        var pct = Math.round((st.recentRate || 0) * 100);
                        var color = pct >= 70 ? '#15803d' : pct >= 30 ? '#b45309' : '#b91c1c';
-                       html += '<div class="text-small mono" style="color:' + color + '">' + pct + '% · ' + st.recentSampleSize + ' 次</div>';
+                       html += '<div class="text-small mono" title="最近 ' + st.recentSampleSize + ' 次成功率" style="color:' + color + '">' + pct + '% · 总 ' + st.totalAttempts + ' 次</div>';
                      } else if (st && st.totalAttempts > 0) {
                        var pctAll = Math.round((st.overallRate || 0) * 100);
                        var colorA = pctAll >= 70 ? '#15803d' : pctAll >= 30 ? '#b45309' : '#b91c1c';
-                       html += '<div class="text-small mono" style="color:' + colorA + '">' + pctAll + '% · ' + st.totalAttempts + ' 次</div>';
+                       html += '<div class="text-small mono" style="color:' + colorA + '">' + pctAll + '% · 总 ' + st.totalAttempts + ' 次</div>';
+                     }
+                     if (cooldown) {
+                       html += '<div class="text-small" style="color:#b91c1c" title="' + String(cooldown.reason || '').replace(/"/g, '&quot;') + '">🥶 冷却至 ' + cooldown.until + '</div>';
+                     }
+                     if (hourUsed) {
+                       html += '<div class="text-small mono" style="color:#64748b">本小时 ' + hourUsed + '</div>';
                      }
                      return html;
                    }
                 %>
                 <% accounts.forEach(function(a) {
-                     var roleLabel = a.role === 'resolver' ? '解析号'
-                                   : a.role === 'sender' ? '发卡号'
-                                   : '通用';
-                     var roleBadge = a.role === 'resolver' ? 'badge-info'
+                     var effectiveLabel = a.role === 'resolver' ? '解析号'
+                                        : a.role === 'sender' ? '发卡号'
+                                        : '通用';
+                     var roleLabel = (a.role_auto === 'auto') ? '自动' : effectiveLabel;
+                     var roleBadge = (a.role_auto === 'auto') ? 'badge-info'
+                                   : (a.role === 'resolver' ? 'badge-info'
                                    : a.role === 'sender' ? 'badge-warn'
-                                   : 'badge-on';
+                                   : 'badge-on');
                 %>
                   <tr id="row-<%= a.id %>" <%= !a.status ? 'style="background:#fff1f2"' : '' %>>
                     <td class="check-cell" onmousedown="cellCheckDown(event,this)" onmouseover="cellCheckOver(this)"><input type="checkbox" class="row-check" value="<%= a.id %>" onclick="event.preventDefault()"></td>
@@ -183,7 +197,10 @@
                       <div class="text-muted text-small"><%= a.session_type || 'telethon_sqlite' %></div>
                     </td>
                     <td>
-                      <span class="badge <%= roleBadge %>"><%= roleLabel %></span>
+                      <span class="badge <%= roleBadge %>" <% if (a.role_auto === 'auto' && a.role_auto_reason) { %>title="<%= (a.role_auto_reason || '').replace(/"/g,'&quot;') %>" style="cursor:help"<% } %>><%= roleLabel %></span>
+                      <% if (a.role_auto === 'auto') { %>
+                        <div class="text-small text-muted" style="margin-top:3px">当前：<%= effectiveLabel %></div>
+                      <% } %>
                       <% if (a.suggestion && a.suggestion.suggestion) {
                            var sLabel = a.suggestion.suggestion === 'resolver' ? '建议解析号' : a.suggestion.suggestion === 'sender' ? '建议发卡号' : '建议' + a.suggestion.suggestion;
                       %>
@@ -195,13 +212,42 @@
                       <% } %>
                     </td>
                     <td>
-                      <%- abilityCellHtml(a.abilities.resolve, a.stats, a.last_error) %>
+                      <%- abilityCellHtml(a.abilities.resolve, a.stats, a.last_error, a.cooldowns && a.cooldowns.resolve, a.hourUsage && a.hourUsage.resolve_h) %>
                       <% if (a.flood_until && a.abilities.resolve.state === 'flood') { %>
                         <div class="text-muted text-small">至 <%= a.flood_until %></div>
                       <% } %>
                     </td>
                     <td>
-                      <%- abilityCellHtml(a.abilities.send, a.sendStats, null) %>
+                      <%- abilityCellHtml(a.abilities.import, a.importStats, a.last_error, a.cooldowns && a.cooldowns.import, a.hourUsage && a.hourUsage.import_h) %>
+                    </td>
+                    <td>
+                      <%- abilityCellHtml(a.abilities.send, a.sendStats, null, null, null) %>
+                    </td>
+                    <td>
+                      <% var rs = a.realSendability; %>
+                      <% if (!rs) { %>
+                        <span class="text-muted text-small">-</span>
+                      <% } else {
+                           var dh = rs.displayHealth;
+                           var color = dh === '可发卡' ? '#15803d'
+                             : dh === '只能 import-only fallback' ? '#0369a1'
+                             : dh === '可解析但发卡风险' ? '#b45309'
+                             : dh === 'import 能力受限' ? '#dc2626'
+                             : dh === 'contact acquisition 高风险' ? '#b91c1c'
+                             : dh === 'payload 风险' ? '#9333ea'
+                             : dh === '断连风险' ? '#0891b2'
+                             : '#6b7280'; %>
+                        <span class="badge" style="background:<%= color %>;color:#fff;font-size:11px" title="<%= rs.displayHealthReason %>"><%= dh %></span>
+                        <div class="text-muted text-small" style="margin-top:2px">近期 ✓<%= rs.recentSuccessCount %>/✗<%= rs.recentFailureCount %> · <%= rs.contactPathModeEstimate %></div>
+                        <% if (dh === 'import 能力受限') { %>
+                          <div class="text-muted text-small" style="margin-top:1px;color:#991b1b" title="协议号 ImportContacts 能力被 Telegram 软限或被 worker 错误标记；ResolvePhone 看似 active 但实际只能解析 caller contacts 列表里的号码，对新号码大概率 PHONE_NOT_OCCUPIED">⚠ 协议号 import 能力受限（影响新号码 ResolvePhone）</div>
+                        <% } else if (dh === '可解析但发卡风险') { %>
+                          <div class="text-muted text-small" style="margin-top:1px;color:#92400e" title="resolve_status='active' 仅代表对自己历史 contacts 内的号码可解析；对新号码（caller 未 ImportContacts 过）会返回 PHONE_NOT_OCCUPIED — 这是 Telegram 隐私规则，不是账号坏">⚠ resolve='active' 仅对历史 contacts 内号码生效；新号码需先 ImportContacts</div>
+                        <% } %>
+                        <% if (rs.lastProtocolErrorReason && rs.lastProtocolErrorReason !== 'UNKNOWN') { %>
+                          <div class="text-muted text-small" title="最近失败码"><%= rs.lastProtocolErrorReason %></div>
+                        <% } %>
+                      <% } %>
                     </td>
                     <td>
                       <% if (a.groups && a.groups.length > 0) { %>
@@ -427,12 +473,13 @@
       <div class="form-group">
         <label class="form-label">导入后角色</label>
         <select id="import-role" class="form-control">
+          <option value="auto">自动（按成功率分配角色）</option>
           <option value="both">通用（解析+发卡）</option>
           <option value="resolver">解析号（专门做号码解析）</option>
           <option value="sender">发卡号（专门发送名片）</option>
         </select>
         <p style="font-size:12px;color:#94a3b8;margin-top:4px">
-          建议把信誉好的老号设为「解析号」，消耗品设为「发卡号」，避免相互污染。
+          推荐选「自动」：系统会根据解析/发卡成功率自动列为通用、解析号或发卡号。
         </p>
       </div>
 
@@ -521,10 +568,14 @@
       <div class="form-group">
         <label class="form-label">角色</label>
         <select id="edit-role" class="form-control">
+          <option value="auto">自动（按成功率分配角色）</option>
           <option value="both">通用（解析+发卡）</option>
           <option value="resolver">解析号</option>
           <option value="sender">发卡号</option>
         </select>
+        <p style="font-size:12px;color:#94a3b8;margin-top:4px;margin-bottom:0">
+          选「自动」时系统会按阈值调整实际角色；选通用/解析/发卡则为固定手动角色。
+        </p>
       </div>
       <div class="form-group">
         <label class="form-label">每条发送延迟（毫秒）</label>
@@ -542,6 +593,8 @@
 <%- include('partials/toast') %>
 <script>
 var loginStep = 'start';
+var ACCOUNT_LIST_TOTAL = <%= pagination.total %>;
+var RUNTIME_STATUS_BATCH_SIZE = 100;
 
 function filterByGroup(groupId) {
   var url = new URL(window.location);
@@ -599,6 +652,32 @@ async function adoptSuggestion(id, role) {
     });
     showToast('已采纳建议，角色更新为 ' + role, 'ok');
     setTimeout(() => location.reload(), 700);
+  } catch(e) { showToast(e.message, 'err'); }
+}
+
+async function lockRoleAuto(id) {
+  if (!confirm('锁定为手动角色？锁定后不再自动调整。')) return;
+  try {
+    const res = await fetch('/admin/settings/auto-role/lock', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ account_id: id }),
+    });
+    const data = await res.json();
+    if (data.ok) { showToast('已锁定为手动', 'ok'); setTimeout(() => location.reload(), 500); }
+    else showToast(data.error || '失败', 'err');
+  } catch(e) { showToast(e.message, 'err'); }
+}
+
+async function unlockRoleAuto(id) {
+  if (!confirm('恢复为自动角色？将受成功率阈值控制。')) return;
+  try {
+    const res = await fetch('/admin/settings/auto-role/unlock', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ account_id: id }),
+    });
+    const data = await res.json();
+    if (data.ok) { showToast('已切回自动', 'ok'); setTimeout(() => location.reload(), 500); }
+    else showToast(data.error || '失败', 'err');
   } catch(e) { showToast(e.message, 'err'); }
 }
 
@@ -672,21 +751,44 @@ function renderRuntimeBadge(el, status) {
   el.title = title || '最后更新：' + new Date().toLocaleString();
 }
 
+function chunkIds(list, size) {
+  var chunks = [];
+  for (var i = 0; i < list.length; i += size) chunks.push(list.slice(i, i + size));
+  return chunks;
+}
+
 async function refreshRuntimeStatus() {
   var badges = Array.from(document.querySelectorAll('.runtime-status[data-account-id]'));
   if (!badges.length) return;
   var ids = badges.map(function(el) { return el.getAttribute('data-account-id'); }).filter(Boolean);
+  if (!ids.length) return;
   var btn = document.getElementById('runtime-refresh-btn');
   if (btn) { btn.disabled = true; btn.textContent = '刷新中...'; }
+  var map = {};
+  var failures = [];
+  var batches = chunkIds(ids, RUNTIME_STATUS_BATCH_SIZE);
   try {
-    var resp = await apiFetch('/admin/accounts/runtime-status?ids=' + encodeURIComponent(ids.join(',')));
-    var map = {};
-    (resp.statuses || []).forEach(function(s) { map[String(s.accountId)] = s; });
+    for (var bi = 0; bi < batches.length; bi++) {
+      var batch = batches[bi];
+      var url = '/admin/accounts/runtime-status?ids=' + encodeURIComponent(batch.join(','));
+      try {
+        var resp = await apiFetch(url);
+        (resp.statuses || []).forEach(function(s) { map[String(s.accountId)] = s; });
+      } catch (batchErr) {
+        failures.push({ batch: bi + 1, total: batches.length, url: url, message: batchErr.message });
+      }
+    }
     badges.forEach(function(el) {
       renderRuntimeBadge(el, map[String(el.getAttribute('data-account-id'))]);
     });
-    var summary = resp.summary || {};
-    showToast('在线状态已刷新：在线 ' + (summary.online || 0) + ' / ' + (summary.total || badges.length), 'ok');
+    var online = 0;
+    Object.keys(map).forEach(function(k) { if (map[k] && map[k].online) online++; });
+    if (failures.length) {
+      var f0 = failures[0];
+      showToast('在线状态部分失败（批次 ' + f0.batch + '/' + f0.total + '）：' + f0.message, 'err');
+    } else {
+      showToast('在线状态已刷新：在线 ' + online + ' / ' + badges.length, 'ok');
+    }
   } catch(e) {
     showToast(e.message, 'err');
   } finally {
@@ -773,7 +875,8 @@ async function batchSetRole(role) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action: 'set_role', role: role, account_ids: ids, concurrency: getBatchConcurrency() }),
     });
-    showToast('已更新 ' + result.updated + ' 个账号的角色为 ' + role, 'ok');
+    var roleNames = { auto: '自动', both: '通用', resolver: '解析号', sender: '发卡号' };
+    showToast('已更新 ' + result.updated + ' 个账号的角色为 ' + (roleNames[role] || role), 'ok');
     setTimeout(() => location.reload(), 900);
   } catch(e) { showToast(e.message, 'err'); }
 }
@@ -1073,7 +1176,11 @@ async function pollCheckJob(jobId, btn, btnLabel) {
 }
 
 async function testRunAccounts() {
-  if (!confirm('三层检测：1) 存活 2) 基线能力 3) 历史成功率\n• banned → 异常/无法登入\n• restricted → 异常/限制\n• flood → 异常/限速中（标记恢复时间）\n是否继续？')) return;
+  if (ACCOUNT_LIST_TOTAL > 20) {
+    showToast('为避免 Telegram 限流，检测全部最多允许 20 个账号，请先筛选或勾选账号。', 'err');
+    return;
+  }
+  if (!confirm('检测全部会调用 Telegram 检测，可能造成账号限流或后台卡顿，建议只勾选少量账号检测。\n\n三层检测：1) 存活 2) 基线能力 3) 历史成功率\n• banned → 异常/无法登入\n• restricted → 异常/限制\n• flood → 异常/限速中（标记恢复时间）\n\n确定继续？')) return;
   var concurrency = parseInt(document.getElementById('check-concurrency').value) || 5;
   var btn = document.getElementById('test-run-btn');
   btn.disabled = true;
@@ -1233,13 +1340,13 @@ function openEditModal(a) {
   document.getElementById('edit-id').value = a.id;
   document.getElementById('edit-name').value = a.account_name || '';
   document.getElementById('edit-status').value = String(a.status);
-  document.getElementById('edit-role').value = a.role || 'both';
+  document.getElementById('edit-role').value = (a.role_auto === 'auto') ? 'auto' : (a.role || 'both');
   document.getElementById('edit-delay').value = a.send_delay_ms;
   document.getElementById('editModal').classList.add('show');
 }
 
 function openImportModal() {
-  document.getElementById('import-role').value = 'both';
+  document.getElementById('import-role').value = 'auto';
   document.getElementById('import-files').value = '';
   document.getElementById('import-strings').value = '';
   document.getElementById('importModal').classList.add('show');

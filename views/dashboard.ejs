@@ -9,91 +9,240 @@
     </div>
     <div class="page-body">
 
-      <!-- 账号健康概览 -->
       <h3 style="font-size:15px;margin-bottom:12px;color:#475569">账号概览</h3>
       <div class="stats-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px;margin-bottom:24px">
-        <div class="stat-card">
-          <div class="val"><%= stats.accountCount %></div>
-          <div class="lbl">全部协议号</div>
-        </div>
-        <div class="stat-card">
-          <div class="val" style="color:#10b981"><%= stats.activeAccountCount %></div>
-          <div class="lbl">启用中</div>
-        </div>
-        <div class="stat-card">
-          <div class="val" style="color:#15803d"><%= stats.healthyAccountCount %></div>
-          <div class="lbl">健康可用</div>
-        </div>
-        <div class="stat-card">
-          <div class="val" style="color:#b45309"><%= stats.restrictedAccountCount %></div>
-          <div class="lbl">被限制</div>
-        </div>
-        <div class="stat-card">
-          <div class="val" style="color:#b91c1c"><%= stats.bannedAccountCount %></div>
-          <div class="lbl">封号/失效</div>
+        <div class="stat-card"><div class="val"><%= stats.accountCount %></div><div class="lbl">全部协议号</div></div>
+        <div class="stat-card"><div class="val" style="color:#10b981"><%= stats.activeAccountCount %></div><div class="lbl">启用中</div></div>
+        <div class="stat-card"><div class="val" style="color:#15803d"><%= stats.healthyAccountCount %></div><div class="lbl">健康可用</div></div>
+        <div class="stat-card"><div class="val" style="color:#b45309"><%= stats.restrictedAccountCount %></div><div class="lbl">健康标记受限</div></div>
+        <div class="stat-card"><div class="val" style="color:#b91c1c"><%= stats.bannedAccountCount %></div><div class="lbl">封号/失效</div></div>
+      </div>
+
+      <% if (stats.abilityBreakdown) { %>
+      <p style="font-size:12px;color:#94a3b8;margin:-12px 0 10px 0">能力拆分（全部 <%= stats.abilityBreakdown.total %> 个协议号）</p>
+      <div class="stats-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px;margin-bottom:24px">
+        <div class="stat-card"><div class="val" style="color:#15803d"><%= stats.abilityBreakdown.bothOk %></div><div class="lbl">双正常</div></div>
+        <div class="stat-card"><div class="val" style="color:#1d4ed8"><%= stats.abilityBreakdown.resolveOnly %></div><div class="lbl">仅解析正常</div></div>
+        <div class="stat-card"><div class="val" style="color:#0369a1"><%= stats.abilityBreakdown.sendOnly %></div><div class="lbl">仅发卡正常</div></div>
+        <div class="stat-card"><div class="val" style="color:#b91c1c"><%= stats.abilityBreakdown.doubleRestricted %></div><div class="lbl">双限制</div></div>
+      </div>
+      <% } %>
+
+      <h3 style="font-size:15px;margin-bottom:12px;color:#475569">Runtime Health</h3>
+      <p id="runtime-health-unavailable" style="display:none;color:#b91c1c;font-size:13px;margin-bottom:12px">Runtime Health 暂时不可用</p>
+      <div id="runtime-health-grid" class="stats-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:14px;margin-bottom:12px">
+        <div class="stat-card"><div class="val" id="rt-rss">—</div><div class="lbl">RSS 内存</div></div>
+        <div class="stat-card"><div class="val" id="rt-heap">—</div><div class="lbl">heapUsed</div></div>
+        <div class="stat-card"><div class="val" id="rt-uptime">—</div><div class="lbl">进程 uptime</div></div>
+        <div class="stat-card"><div class="val" id="rt-enabled">—</div><div class="lbl">启用账号</div></div>
+        <div class="stat-card"><div class="val" style="color:#10b981" id="rt-connected">—</div><div class="lbl">已连线</div></div>
+        <div class="stat-card"><div class="val" id="rt-connecting">—</div><div class="lbl">connecting</div></div>
+        <div class="stat-card"><div class="val" style="color:#b91c1c" id="rt-failed">—</div><div class="lbl">failed</div></div>
+        <div class="stat-card"><div class="val" id="rt-offline">—</div><div class="lbl">offline</div></div>
+      </div>
+
+      <h3 style="font-size:15px;margin-bottom:12px;color:#475569">Protocol Limits（协议池门禁快照）</h3>
+      <p id="protocol-limits-unavailable" style="display:none;color:#b45309;font-size:13px;margin-bottom:12px">Protocol Limits 暂不可用（Worker 未返回 protocolLimits）</p>
+      <div id="protocol-limits-grid" class="stats-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:14px;margin-bottom:24px">
+        <div class="stat-card"><div class="val" style="color:#15803d" id="pl-send">—</div><div class="lbl">availableForSendCard</div></div>
+        <div class="stat-card"><div class="val" style="color:#1d4ed8" id="pl-resolve">—</div><div class="lbl">availableForResolve</div></div>
+        <div class="stat-card"><div class="val" style="color:#0369a1" id="pl-import">—</div><div class="lbl">availableForImport</div></div>
+        <div class="stat-card"><div class="val" style="color:#0f766e" id="pl-contact-resolve-first">—</div><div class="lbl">contactPathResolveFirst</div></div>
+        <div class="stat-card"><div class="val" style="color:#64748b" id="pl-contact-and">—</div><div class="lbl">oldAndContactPath</div></div>
+        <div class="stat-card"><div class="val" style="color:#b45309" id="pl-lim-import">—</div><div class="lbl">limitedImport</div></div>
+        <div class="stat-card"><div class="val" style="color:#b45309" id="pl-lim-resolve">—</div><div class="lbl">limitedResolve</div></div>
+        <div class="stat-card"><div class="val" id="pl-cooldown">—</div><div class="lbl">cooldownActive</div></div>
+      </div>
+
+      <h3 style="font-size:15px;margin-bottom:8px;color:#475569">NO_AVAILABLE_HEALTHY / Contact Path 诊断</h3>
+      <p style="font-size:12px;color:#64748b;margin:0 0 12px 0;line-height:1.6">
+        <strong>只读说明：</strong>这不是号码有效性判断；不是 Bot 兜底问题；是协议号 <strong>contact path / import</strong> 能力池风险。
+        本区块仅展示 DB + 日志归因，<strong>不会</strong>检测 Telegram、<strong>不会</strong>恢复账号。
+        <code>availableForSendCard</code> 高不代表能发 phone-only 名片。resolve-first 下请对照 <code>contactPathResolveFirst</code>（非 <code>availableForImport</code>）；<code>import restricted</code> 多为 fallback/风险指标，不等于解析不可用。
+      </p>
+      <p id="no-avail-unavailable" style="display:none;color:#b91c1c;font-size:13px;margin-bottom:12px">Contact Path 诊断报表暂时不可用</p>
+      <div id="no-avail-grid" class="stats-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:14px;margin-bottom:12px">
+        <div class="stat-card"><div class="val" style="color:#15803d" id="na-send">—</div><div class="lbl">availableForSendCard</div></div>
+        <div class="stat-card"><div class="val" style="color:#1d4ed8" id="na-resolve">—</div><div class="lbl">availableForResolve</div></div>
+        <div class="stat-card"><div class="val" style="color:#0369a1" id="na-import">—</div><div class="lbl">availableForImport</div></div>
+        <div class="stat-card"><div class="val" style="color:#b91c1c" id="na-contact-path">—</div><div class="lbl">contactPathAvailable</div></div>
+        <div class="stat-card"><div class="val" style="color:#b45309" id="na-recent-noavail">—</div><div class="lbl">recentNoAvailable</div></div>
+        <div class="stat-card"><div class="val" id="na-cause">—</div><div class="lbl">suspectedMainCause</div></div>
+        <div class="stat-card"><div class="val" id="na-t385">—</div><div class="lbl">#385 NO_AVAIL</div></div>
+        <div class="stat-card"><div class="val" id="na-t386">—</div><div class="lbl">#386 NO_AVAIL</div></div>
+        <div class="stat-card"><div class="val" id="na-t387">—</div><div class="lbl">#387 NO_AVAIL</div></div>
+        <div class="stat-card"><div class="val" id="na-bot">—</div><div class="lbl">botStageCount Σ</div></div>
+        <div class="stat-card"><div class="val" id="na-resolve-fail">—</div><div class="lbl">resolveFailure Σ</div></div>
+      </div>
+      <div class="card" style="margin-bottom:24px">
+        <div class="card-header"><h3 style="font-size:14px;margin:0">limitedReasonSummary TopN（日志聚合）</h3></div>
+        <div class="card-body" style="font-size:12px">
+          <ul id="na-limit-reasons" style="margin:0;padding-left:18px;line-height:1.7"><li>载入中…</li></ul>
+          <p style="color:#94a3b8;font-size:11px;margin:8px 0 0 0" id="na-refreshed-at"></p>
+          <p style="color:#94a3b8;font-size:11px;margin:4px 0 0 0" id="na-warnings"></p>
         </div>
       </div>
 
-      <!-- 数据概览 -->
+      <h3 style="font-size:15px;margin-bottom:12px;color:#475569">Resolver 池</h3>
+      <% if (stats.resolverReadiness) { %>
+      <div class="stats-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:14px;margin-bottom:24px">
+        <div class="stat-card"><div class="val" style="color:#1d4ed8"><%= stats.resolverReadiness.usable %></div><div class="lbl">立即可用</div></div>
+        <div class="stat-card"><div class="val" style="color:#15803d"><%= stats.resolverReadiness.healthy %></div><div class="lbl">健康池</div></div>
+        <div class="stat-card"><div class="val" style="color:#b45309"><%= stats.resolverReadiness.isolated %></div><div class="lbl">隔离</div></div>
+        <div class="stat-card"><div class="val" style="color:#475569"><%= stats.resolverReadiness.strategy %></div><div class="lbl">策略</div></div>
+      </div>
+      <% } %>
+
       <h3 style="font-size:15px;margin-bottom:12px;color:#475569">数据概览</h3>
       <div class="stats-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:14px;margin-bottom:24px">
-        <div class="stat-card">
-          <div class="val"><%= stats.taskCount %></div>
-          <div class="lbl">累计任务数</div>
-        </div>
-        <div class="stat-card">
-          <div class="val" style="color:#1d4ed8"><%= stats.cacheSummary.total %></div>
-          <div class="lbl">号码缓存</div>
-        </div>
-        <div class="stat-card">
-          <div class="val" style="color:#15803d"><%= stats.cacheSummary.resolved %></div>
-          <div class="lbl">已解析</div>
-        </div>
-        <div class="stat-card">
-          <div class="val" style="color:#b91c1c"><%= stats.cacheSummary.unresolved %></div>
-          <div class="lbl">未解析</div>
-        </div>
-        <div class="stat-card">
-          <div class="val"><%= stats.userCount %></div>
-          <div class="lbl">使用者总数</div>
-        </div>
-        <div class="stat-card">
-          <div class="val"><%= stats.whitelistCount %></div>
-          <div class="lbl">私聊白名单</div>
-        </div>
-        <div class="stat-card">
-          <div class="val"><%= stats.groupCount %></div>
-          <div class="lbl">授权群组</div>
-        </div>
+        <div class="stat-card"><div class="val"><%= stats.taskCount %></div><div class="lbl">累计任务</div></div>
+        <div class="stat-card"><div class="val"><%= stats.userCount %></div><div class="lbl">使用者</div></div>
+        <div class="stat-card"><div class="val"><%= stats.groupCount %></div><div class="lbl">授权群组</div></div>
       </div>
 
-      <!-- 快速导航 -->
       <div class="card" style="margin-bottom:20px">
         <div class="card-header"><h3>快速导航</h3></div>
         <div class="card-body" style="display:flex;gap:12px;flex-wrap:wrap">
           <a href="/admin/accounts" class="btn btn-primary">📱 账号管理</a>
           <a href="/admin/tasks" class="btn btn-primary">📋 任务记录</a>
-          <a href="/admin/users" class="btn btn-secondary">👥 使用者管理</a>
-          <a href="/admin/permissions" class="btn btn-secondary">🔐 使用权限</a>
-        </div>
-      </div>
-
-      <!-- 使用流程 -->
-      <div class="card">
-        <div class="card-header"><h3>📋 使用流程</h3></div>
-        <div class="card-body" style="line-height:1.9;color:#475569">
-          <p><strong>1. 添加账号</strong>：账号管理 → 「批量导入 Session」上传 <code>.session</code> 文件，或「正常登入 Telegram」用手机号登录。</p>
-          <p><strong>2. 配置角色</strong>：把信誉好的老号设为<span class="badge badge-info">解析号</span>，发卡用消耗号设为<span class="badge badge-warn">发卡号</span>。</p>
-          <p><strong>3. 健康检测</strong>：「测试运行」对所有账号跑三层检测（存活 / 基线能力 / 实战成功率）。</p>
-          <p><strong>4. 授权使用</strong>：使用权限 → 添加 Telegram 用户 ID（私聊）或群组 ID（群发）。</p>
-          <p><strong>5. 发送名片</strong>：用户在已授权聊天发送 <code>card\n+86138...\n+86139...</code>，系统自动用 resolver 池预解析、sender 池发卡。</p>
-          <p style="color:#94a3b8;font-size:12px;margin-top:12px">
-            ⚡ 软件机制：缓存命中的号码直接复用 user_id 跳过解析；失败号码自动进入回扫队列（每日 03:00 + 任务结束后重试）。
-          </p>
+          <a href="/admin/settings" class="btn btn-secondary">⚙️ 系统设置</a>
         </div>
       </div>
     </div>
   </div>
 </div>
+<script>
+(function() {
+  function formatBytes(n) {
+    if (n == null || isNaN(n)) return '—';
+    var units = ['B', 'KB', 'MB', 'GB'];
+    var v = Number(n);
+    var i = 0;
+    while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+    return v.toFixed(i === 0 ? 0 : 1) + ' ' + units[i];
+  }
+  function formatUptime(sec) {
+    if (sec == null || isNaN(sec)) return '—';
+    var s = Math.floor(Number(sec));
+    return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+  }
+  function setText(id, text) {
+    var el = document.getElementById(id);
+    if (el) el.textContent = text;
+  }
+
+  async function refreshRuntimeHealth() {
+    var unavailable = document.getElementById('runtime-health-unavailable');
+    try {
+      var res = await fetch('/admin/health/runtime', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
+      var body = await res.json().catch(function() { return {}; });
+      if (!res.ok || !body.success || !body.data) {
+        if (unavailable) unavailable.style.display = 'block';
+        return;
+      }
+      if (unavailable) unavailable.style.display = 'none';
+      var d = body.data;
+      var mem = (d.process && d.process.memory) || {};
+      var pool = d.accountPool || {};
+      setText('rt-rss', formatBytes(mem.rss));
+      setText('rt-heap', formatBytes(mem.heapUsed));
+      setText('rt-uptime', formatUptime(d.process && d.process.uptimeSec));
+      setText('rt-enabled', pool.enabledInDb != null ? String(pool.enabledInDb) : '—');
+      setText('rt-connected', pool.connected != null ? String(pool.connected) : '—');
+      setText('rt-connecting', pool.connecting != null ? String(pool.connecting) : '—');
+      setText('rt-failed', pool.failed != null ? String(pool.failed) : '—');
+      setText('rt-offline', pool.offline != null ? String(pool.offline) : '—');
+
+      var pl = d.protocolLimits;
+      var plUnavail = document.getElementById('protocol-limits-unavailable');
+      if (!pl) {
+        if (plUnavail) plUnavail.style.display = 'block';
+      } else {
+        if (plUnavail) plUnavail.style.display = 'none';
+        setText('pl-send', pl.availableForSendCard);
+        setText('pl-resolve', pl.availableForResolve);
+        setText('pl-import', pl.availableForImport);
+        setText('pl-contact-resolve-first', pl.availableForContactPathResolveFirst);
+        setText('pl-contact-and', pl.oldAndContactPathAvailable);
+        setText('pl-lim-import', pl.limitedImport);
+        setText('pl-lim-resolve', pl.limitedResolve);
+        setText('pl-cooldown', pl.cooldownActive);
+      }
+    } catch (_) {
+      if (unavailable) unavailable.style.display = 'block';
+    }
+  }
+
+  async function refreshNoAvailableReport() {
+    var unavail = document.getElementById('no-avail-unavailable');
+    var q = 'taskIds=385,386,387&chatId=-1003913200623&taskLimit=20';
+    try {
+      var res = await fetch('/admin/health/no-available-report?' + q, {
+        credentials: 'same-origin',
+        headers: { Accept: 'application/json' },
+      });
+      var body = await res.json().catch(function() { return {}; });
+      if (!res.ok || !body.success || !body.report) {
+        if (unavail) unavail.style.display = 'block';
+        return;
+      }
+      if (unavail) unavail.style.display = 'none';
+      var r = body.report;
+      var s = r.summary || {};
+      setText('na-send', s.availableForSendCard);
+      setText('na-resolve', s.availableForResolve);
+      setText('na-import', s.availableForImport);
+      setText('na-contact-path', s.contactPathAvailableEstimate);
+      setText('na-recent-noavail', s.recentNoAvailableCount);
+      setText('na-cause', (r.noAvailableAnalysis && r.noAvailableAnalysis.suspectedMainCause) || '—');
+
+      var tasks = r.recentTasks || [];
+      function taskNoAvail(id) {
+        var t = tasks.find(function(x) { return x.taskId === id; });
+        return t ? t.noAvailableHealthyCount : '—';
+      }
+      setText('na-t385', taskNoAvail(385));
+      setText('na-t386', taskNoAvail(386));
+      setText('na-t387', taskNoAvail(387));
+
+      var botSum = 0;
+      var resolveSum = 0;
+      tasks.forEach(function(t) {
+        botSum += Number(t.botStageCount) || 0;
+        resolveSum += Number(t.resolveFailureCount) || 0;
+      });
+      setText('na-bot', String(botSum));
+      setText('na-resolve-fail', String(resolveSum));
+
+      var list = document.getElementById('na-limit-reasons');
+      var reasons = r.limitedReasonSummary || (r.noAvailableAnalysis && r.noAvailableAnalysis.limitedReasonSummaryTopN) || [];
+      if (list) {
+        if (!reasons.length) {
+          list.innerHTML = '<li>无日志聚合项（可能 LOG 缺失）</li>';
+        } else {
+          list.innerHTML = reasons.map(function(row) {
+            return '<li><strong>' + row.reason + '</strong> — ' + row.count + '</li>';
+          }).join('');
+        }
+      }
+      var refreshed = document.getElementById('na-refreshed-at');
+      if (refreshed) refreshed.textContent = '上次更新：' + new Date().toLocaleString() + (r.generatedAt ? ' · report ' + r.generatedAt : '');
+      var warnEl = document.getElementById('na-warnings');
+      if (warnEl && r.warnings && r.warnings.length) {
+        warnEl.textContent = 'warnings: ' + r.warnings.join(' | ');
+      }
+    } catch (_) {
+      if (unavail) unavail.style.display = 'block';
+    }
+  }
+
+  document.addEventListener('DOMContentLoaded', function() {
+    refreshRuntimeHealth();
+    refreshNoAvailableReport();
+    setInterval(refreshRuntimeHealth, 45000);
+    setInterval(refreshNoAvailableReport, 60000);
+  });
+})();
+</script>
 </body>
 </html>

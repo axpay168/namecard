@@ -1,5 +1,6 @@
 // 任务记录服务（M9）
 const db = require('./db');
+const settings = require('./settings');
 
 function getRunningTaskByChat(chatId) {
   if (!chatId) return null;
@@ -12,7 +13,26 @@ function getRunningTaskByChat(chatId) {
   `).get(String(chatId)) || null;
 }
 
-function startTask({ source, chatId, chatTitle, requestedBy, totalNumbers, note }) {
+function getLastTaskByChat(chatId) {
+  if (!chatId) return null;
+  return db.prepare(`
+    SELECT id, status, created_at
+    FROM send_tasks
+    WHERE chat_id = ?
+    ORDER BY id DESC
+    LIMIT 1
+  `).get(String(chatId)) || null;
+}
+
+function parseSqliteUtcMs(value) {
+  if (!value) return NaN;
+  const s = String(value).trim();
+  if (!s) return NaN;
+  if (/[zZ]$/.test(s) || /[+-]\d{2}:?\d{2}$/.test(s)) return Date.parse(s);
+  return Date.parse(s.replace(' ', 'T') + 'Z');
+}
+
+function assertChatAcceptAllowed(chatId) {
   const running = getRunningTaskByChat(chatId);
   if (running) {
     const err = new Error(`同群已有任务 #${running.id} 正在执行，请完成或取消后再开始。`);
@@ -20,6 +40,32 @@ function startTask({ source, chatId, chatTitle, requestedBy, totalNumbers, note 
     err.task = running;
     throw err;
   }
+
+  const cooldownSec = settings.getNumber('task_accept_cooldown_seconds', 300);
+  if (!cooldownSec || cooldownSec <= 0) return;
+
+  const last = getLastTaskByChat(chatId);
+  if (!last) return;
+
+  const lastMs = parseSqliteUtcMs(last.created_at);
+  if (!Number.isFinite(lastMs)) return;
+
+  const elapsedSec = Math.floor((Date.now() - lastMs) / 1000);
+  if (elapsedSec >= cooldownSec) return;
+
+  const remaining = cooldownSec - elapsedSec;
+  const err = new Error(
+    `本群接单冷却中，请 ${remaining} 秒后再试（上次任务 #${last.id}，状态 ${last.status}）。`
+  );
+  err.code = 'CHAT_ACCEPT_COOLDOWN';
+  err.remainingSeconds = remaining;
+  err.lastTaskId = last.id;
+  err.lastTaskStatus = last.status;
+  throw err;
+}
+
+function startTask({ source, chatId, chatTitle, requestedBy, totalNumbers, note }) {
+  assertChatAcceptAllowed(chatId);
   try {
     const result = db.prepare(`
       INSERT INTO send_tasks (source, chat_id, chat_title, requested_by, total_numbers, note, status)
@@ -46,13 +92,28 @@ function addItem(taskId, phone) {
   return r.lastInsertRowid;
 }
 
-function updateItem(itemId, { status, accountId, userId, errorReason, senderType, senderId, senderName, telegramMessageId }) {
+function updateItem(itemId, {
+  status,
+  accountId,
+  userId,
+  errorReason,
+  protocolErrorReason,
+  botErrorReason,
+  fallbackStage,
+  senderType,
+  senderId,
+  senderName,
+  telegramMessageId,
+}) {
   db.prepare(`
     UPDATE send_task_items SET
       status = COALESCE(?, status),
       account_id = COALESCE(?, account_id),
       user_id = COALESCE(?, user_id),
       error_reason = CASE WHEN ? = 'success' THEN NULL ELSE COALESCE(?, error_reason) END,
+      protocol_error_reason = COALESCE(?, protocol_error_reason),
+      bot_error_reason = COALESCE(?, bot_error_reason),
+      fallback_stage = COALESCE(?, fallback_stage),
       sender_type = COALESCE(?, sender_type),
       sender_id = COALESCE(?, sender_id),
       sender_name = COALESCE(?, sender_name),
@@ -65,6 +126,9 @@ function updateItem(itemId, { status, accountId, userId, errorReason, senderType
     userId || null,
     status || null,
     errorReason || null,
+    protocolErrorReason || null,
+    botErrorReason || null,
+    fallbackStage || null,
     senderType || null,
     senderId || null,
     senderName || null,
@@ -78,7 +142,17 @@ function normalizePhone(phone) {
   return String(phone || '').replace(/[^\d+]/g, '').replace(/^\+/, '');
 }
 
-function updateItemsByPhones(taskId, phones, { status, errorReason, senderType, senderId, senderName, telegramMessageId }) {
+function updateItemsByPhones(taskId, phones, {
+  status,
+  errorReason,
+  protocolErrorReason,
+  botErrorReason,
+  fallbackStage,
+  senderType,
+  senderId,
+  senderName,
+  telegramMessageId,
+}) {
   const wanted = new Set((phones || []).map(normalizePhone).filter(Boolean));
   if (!wanted.size) return 0;
   const items = db.prepare('SELECT id, phone FROM send_task_items WHERE task_id = ?').all(taskId);
@@ -86,6 +160,9 @@ function updateItemsByPhones(taskId, phones, { status, errorReason, senderType, 
     UPDATE send_task_items SET
       status = ?,
       error_reason = ?,
+      protocol_error_reason = COALESCE(?, protocol_error_reason),
+      bot_error_reason = COALESCE(?, bot_error_reason),
+      fallback_stage = COALESCE(?, fallback_stage),
       sender_type = COALESCE(?, sender_type),
       sender_id = COALESCE(?, sender_id),
       sender_name = COALESCE(?, sender_name),
@@ -99,6 +176,9 @@ function updateItemsByPhones(taskId, phones, { status, errorReason, senderType, 
     const result = update.run(
       status,
       status === 'success' ? null : (errorReason || null),
+      protocolErrorReason || null,
+      botErrorReason || null,
+      fallbackStage || null,
       senderType || null,
       senderId || null,
       senderName || null,
@@ -198,6 +278,8 @@ function getDailySummary(days = 7) {
 
 module.exports = {
   getRunningTaskByChat,
+  getLastTaskByChat,
+  assertChatAcceptAllowed,
   startTask,
   addItem,
   updateItem,

@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node src/app.js",
     "create-admin": "node scripts/create-admin.js",
-    "login-telegram": "node scripts/login-telegram.js"
+    "login-telegram": "node scripts/login-telegram.js",
+    "setup-pm2-logrotate": "node scripts/setup-pm2-logrotate.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

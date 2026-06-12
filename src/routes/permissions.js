@@ -97,7 +97,19 @@ router.put('/groups/:id', requireAuth, (req, res) => {
 });
 
 // 让群组的账号池成员加入此群
-const { joinGroupForAllAccounts, leaveGroupForAccounts } = require('../account-manager');
+const workerClient = require('../worker-client');
+
+async function joinGroupForAllAccounts(target, accountIds) {
+  const result = await workerClient.joinGroup(target, accountIds);
+  if (!result.ok) throw new Error(result.error || '协议号服务暂不可用');
+  return result.data;
+}
+
+async function leaveGroupForAccounts(target, accountIds) {
+  const result = await workerClient.leaveGroup(target, accountIds);
+  if (!result.ok) throw new Error(result.error || '协议号服务暂不可用');
+  return result.data;
+}
 
 router.post('/groups/:id/pool-join', requireAuth, async (req, res) => {
   const grp = db.prepare('SELECT * FROM `groups` WHERE id = ?').get(req.params.id);

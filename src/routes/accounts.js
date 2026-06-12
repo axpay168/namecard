@@ -7,21 +7,47 @@ const { TelegramClient } = require('telegram');
 const { StringSession } = require('telegram/sessions');
 const db = require('../db');
 const { requireAuth } = require('../middleware/auth');
-const {
-  reloadAccount,
-  stopAccount,
-  updateAccountTelegramName,
-  scanAndImportSessions,
-  telethonToStringSession,
-  joinGroupForAllAccounts,
-  leaveGroupForAccounts,
-  getAccountRuntimeStatuses,
-} = require('../account-manager');
+const workerClient = require('../worker-client');
+
+async function reloadAccount(accountId) {
+  const result = await workerClient.reloadAccount(accountId);
+  if (!result.ok) throw new Error(result.error || '协议号服务暂不可用');
+}
+
+async function stopAccount(accountId) {
+  const result = await workerClient.stopAccount(accountId);
+  if (!result.ok) throw new Error(result.error || '协议号服务暂不可用');
+}
+
+async function updateAccountTelegramName(accountId, name) {
+  const result = await workerClient.updateTelegramName(accountId, name);
+  if (!result.ok) throw new Error(result.error || '协议号服务暂不可用');
+  return result.data;
+}
+
+async function scanAndImportSessions() {
+  const result = await workerClient.scanSessions();
+  if (!result.ok) throw new Error(result.error || '协议号服务暂不可用');
+}
+
+async function joinGroupForAllAccounts(target, accountIds, options = {}) {
+  const result = await workerClient.joinGroup(target, accountIds, options.concurrency);
+  if (!result.ok) throw new Error(result.error || '协议号服务暂不可用');
+  return result.data;
+}
+
+async function leaveGroupForAccounts(target, accountIds, options = {}) {
+  const result = await workerClient.leaveGroup(target, accountIds, options.concurrency);
+  if (!result.ok) throw new Error(result.error || '协议号服务暂不可用');
+  return result.data;
+}
+
 const telegramLogin = require('../telegram-login-manager');
 const sessionImporter = require('../session-importer');
 const healthChecker = require('../health-checker');
 const twoFaManager = require('../two-fa-manager');
 const operationLock = require('../operation-lock');
+const accountRole = require('../account-role');
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -215,13 +241,21 @@ async function archiveAbnormalAccount(account, category, reason, extra = {}) {
     UPDATE accounts SET
       status = 0,
       health_status = ?,
+      resolve_status = ?,
+      import_status = ?,
+      send_status = ?,
       last_health_check = CURRENT_TIMESTAMP,
       last_error = ?,
+      ability_last_error = ?,
       flood_until = ?,
       updated_at = CURRENT_TIMESTAMP
     WHERE id = ?
   `).run(
     category,
+    category,
+    category,
+    category,
+    reason || null,
     reason || null,
     extra.floodUntil || null,
     account.id
@@ -247,7 +281,8 @@ router.get('/', requireAuth, (req, res) => {
   // 启用/禁用筛选: '1' = 启用, '0' = 禁用, null = 全部
   const filterStatus = req.query.status === '1' ? 1 : req.query.status === '0' ? 0 : null;
   // 角色筛选：和启用/禁用、群组筛选同时生效
-  const filterRole = ['sender', 'resolver', 'both'].includes(req.query.role) ? req.query.role : null;
+  const filterRoleRaw = String(req.query.role || '');
+  const filterRole = ['sender', 'resolver', 'both', 'auto'].includes(filterRoleRaw) ? filterRoleRaw : null;
   const searchQuery = String(req.query.q || '').trim();
 
   let filteredIds = null;
@@ -266,7 +301,9 @@ router.get('/', requireAuth, (req, res) => {
     clauses.push('status = ?');
     params.push(filterStatus);
   }
-  if (filterRole) {
+  if (filterRole === 'auto') {
+    clauses.push("role_auto = 'auto'");
+  } else if (filterRole) {
     clauses.push('role = ?');
     params.push(filterRole);
   }
@@ -317,13 +354,57 @@ router.get('/', requireAuth, (req, res) => {
     }
   }
 
+  // 当前小时配额用量与冷却（批量查一次）
+  const accountQuota = require('../account-quota');
+  const idsForUsage = allAccounts.map(a => a.id);
+  const usageMap = new Map(); // id -> { resolve_h: n, import_h: n }
+  const cooldownMap = new Map(); // id -> { resolve: ..., import: ... }
+  if (idsForUsage.length) {
+    const ph = idsForUsage.map(() => '?').join(',');
+    const hb = accountQuota.hourBucket();
+    const usageRows = db.prepare(`
+      SELECT account_id, ability, used FROM account_quota_usage
+      WHERE account_id IN (${ph}) AND hour_bucket = ?
+    `).all(...idsForUsage, hb);
+    for (const r of usageRows) {
+      const m = usageMap.get(r.account_id) || {};
+      m[r.ability + '_h'] = r.used;
+      usageMap.set(r.account_id, m);
+    }
+    const cdRows = db.prepare(`
+      SELECT account_id, ability, cooldown_until, reason
+      FROM account_cooldowns
+      WHERE account_id IN (${ph}) AND cooldown_until > datetime('now')
+    `).all(...idsForUsage);
+    for (const r of cdRows) {
+      const m = cooldownMap.get(r.account_id) || {};
+      m[r.ability] = { until: r.cooldown_until, reason: r.reason };
+      cooldownMap.set(r.account_id, m);
+    }
+  }
+
+  // 真实 phone-only 发卡可用性（基于 send_task_items 真实任务结果，只读）：
+  // 纠正「解析正常 ≠ 可发卡」误导，给出 displayHealth / contactPathModeEstimate 等。
+  const realSendability = require('../account-real-sendability');
+  const realMap = new Map();
+  try {
+    const taskIds = realSendability.getRecentProtocolTaskIds();
+    for (const a of realSendability.annotateAccounts(allAccounts, { taskIds })) {
+      realMap.set(a.id, a.realSendability);
+    }
+  } catch (_) { /* 报表派生失败不应影响账号页 */ }
+
   const enriched = allAccounts.map(a => ({
     ...a,
     stats: healthChecker.getAccountStats(a),
+    importStats: healthChecker.getImportStats(a),
     sendStats: healthChecker.getSendStats(a),
     abilities: healthChecker.deriveAbilities(a),
     suggestion: healthChecker.suggestRole(a),
     groups: accountToGroups.get(a.id) || [],
+    hourUsage: usageMap.get(a.id) || {},
+    cooldowns: cooldownMap.get(a.id) || {},
+    realSendability: realMap.get(a.id) || null,
   }));
 
   res.render('accounts', {
@@ -338,22 +419,35 @@ router.get('/', requireAuth, (req, res) => {
   });
 });
 
-router.get('/runtime-status', requireAuth, (req, res) => {
-  const ids = String(req.query.ids || '')
-    .split(',')
-    .map(v => parseInt(v, 10))
-    .filter(Boolean);
-  const statuses = getAccountRuntimeStatuses(ids);
-  res.json({
-    success: true,
-    statuses,
-    summary: {
-      total: statuses.length,
-      online: statuses.filter(s => s.online).length,
-      connecting: statuses.filter(s => s.state === 'connecting').length,
-      failed: statuses.filter(s => s.state === 'failed').length,
-    },
-  });
+router.get('/runtime-status', requireAuth, async (req, res, next) => {
+  try {
+    const ids = String(req.query.ids || '')
+      .split(',')
+      .map(v => parseInt(v, 10))
+      .filter(Boolean);
+    const result = await workerClient.getRuntimeAccounts(ids);
+    if (!result.ok) {
+      return res.json({
+        success: false,
+        error: result.error || '协议号服务暂不可用',
+        statuses: [],
+        summary: { total: 0, online: 0, connecting: 0, failed: 0 },
+      });
+    }
+    const statuses = (result.data && result.data.statuses) || [];
+    res.json({
+      success: true,
+      statuses,
+      summary: (result.data && result.data.summary) || {
+        total: statuses.length,
+        online: statuses.filter(s => s.online).length,
+        connecting: statuses.filter(s => s.state === 'connecting').length,
+        failed: statuses.filter(s => s.state === 'failed').length,
+      },
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // 单账号详情
@@ -368,12 +462,13 @@ router.get('/:id/detail', requireAuth, (req, res) => {
 });
 
 // 扫描 session 目录并导入新账号
-router.post('/scan', requireAuth, (req, res) => {
+router.post('/scan', requireAuth, async (req, res) => {
   try {
-    scanAndImportSessions();
+    await scanAndImportSessions();
     res.json({ success: true });
   } catch (err) {
-    res.status(500).json({ error: err.message });
+    const status = String(err.message || '').includes('暂不可用') ? 503 : 500;
+    res.status(status).json({ error: err.message });
   }
 });
 
@@ -445,11 +540,26 @@ async function processOneAccount(account) {
   if (health.ok) {
     db.prepare(`
       UPDATE accounts SET
-        status = 1, health_status = ?, last_health_check = CURRENT_TIMESTAMP,
+        status = 1,
+        health_status = ?,
+        resolve_status = ?,
+        import_status = ?,
+        send_status = ?,
+        last_health_check = CURRENT_TIMESTAMP,
         last_error = ?, flood_until = NULL, updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
-    `).run(health.category || 'active', health.reason || null, account.id);
+    `).run(
+      health.category || 'active',
+      health.resolveStatus || health.category || 'active',
+      health.importStatus || 'unknown',
+      health.sendStatus || 'active',
+      health.reason || null,
+      account.id
+    );
     await reloadAccount(account.id);
+    try {
+      require('../account-policy').applyDisableIfNeeded(account.id);
+    } catch (_) {}
     return { id: account.id, phone: account.phone_number, status: health.category || 'active', reason: health.reason || '健康' };
   }
 
@@ -479,7 +589,11 @@ async function processOneAccount(account) {
   }
   // 兜底
   db.prepare(`
-    UPDATE accounts SET health_status = 'unknown', last_health_check = CURRENT_TIMESTAMP,
+    UPDATE accounts SET health_status = 'unknown',
+      resolve_status = COALESCE(NULLIF(resolve_status, ''), 'unknown'),
+      import_status = COALESCE(NULLIF(import_status, ''), 'unknown'),
+      send_status = COALESCE(NULLIF(send_status, ''), 'unknown'),
+      last_health_check = CURRENT_TIMESTAMP,
       last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
   `).run(health.reason || null, account.id);
   await reloadAccount(account.id);
@@ -580,8 +694,7 @@ router.post('/import/files', requireAuth, upload.array('files', 100), async (req
   if (!req.files || req.files.length === 0) {
     return res.status(400).json({ error: '未上传任何文件' });
   }
-  const role = req.body.role && ['resolver', 'sender', 'both'].includes(req.body.role)
-    ? req.body.role : 'both';
+  const role = accountRole.isValidRoleChoice(req.body.role) ? req.body.role : 'auto';
 
   const results = [];
   for (const file of req.files) {
@@ -617,8 +730,7 @@ router.post('/import/strings', requireAuth, async (req, res) => {
   if (!text.trim()) {
     return res.status(400).json({ error: '请粘贴 StringSession 内容' });
   }
-  const role = req.body.role && ['resolver', 'sender', 'both'].includes(req.body.role)
-    ? req.body.role : 'both';
+  const role = accountRole.isValidRoleChoice(req.body.role) ? req.body.role : 'auto';
 
   const results = sessionImporter.importStringSessionsBulk(text, { role });
   await runWithConcurrency(
@@ -643,11 +755,12 @@ router.post('/import/strings', requireAuth, async (req, res) => {
 router.put('/:id/role', requireAuth, async (req, res) => {
   const id = parseInt(req.params.id);
   const role = req.body.role;
-  if (!['resolver', 'sender', 'both'].includes(role)) {
-    return res.status(400).json({ error: '无效角色，必须为 resolver / sender / both' });
+  if (!accountRole.isValidRoleChoice(role)) {
+    return res.status(400).json({ error: '无效角色，必须为 auto / resolver / sender / both' });
   }
-  const r = db.prepare('UPDATE accounts SET role = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(role, id);
-  if (r.changes === 0) return res.status(404).json({ error: '账号不存在' });
+  const exists = db.prepare('SELECT id FROM accounts WHERE id = ?').get(id);
+  if (!exists) return res.status(404).json({ error: '账号不存在' });
+  accountRole.applyRoleChoice(id, role);
   res.json({ success: true });
 });
 
@@ -747,11 +860,13 @@ router.post('/batch', requireAuth, async (req, res) => {
     }
     if (action === 'set_role') {
       const role = req.body.role;
-      if (!['resolver', 'sender', 'both'].includes(role)) {
+      if (!accountRole.isValidRoleChoice(role)) {
         return res.status(400).json({ error: '无效角色' });
       }
-      const r = db.prepare(`UPDATE accounts SET role = ?, updated_at = CURRENT_TIMESTAMP WHERE id IN (${placeholders})`).run(role, ...ids);
-      return res.json({ success: true, action, updated: r.changes, concurrency });
+      for (const id of ids) {
+        accountRole.applyRoleChoice(id, role, '批量');
+      }
+      return res.json({ success: true, action, updated: ids.length, concurrency });
     }
     if (action === 'set_delay') {
       const val = parseInt(req.body.value);
@@ -798,7 +913,26 @@ router.post('/batch', requireAuth, async (req, res) => {
           await stopAccount(account.id);
           const health = await healthChecker.checkAccountHealth(account);
           if (health.ok) {
-            db.prepare(`UPDATE accounts SET status = 1, health_status = ?, last_health_check = CURRENT_TIMESTAMP, last_error = ?, flood_until = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(health.category || 'active', health.reason || null, account.id);
+            db.prepare(`
+              UPDATE accounts SET
+                status = 1,
+                health_status = ?,
+                resolve_status = ?,
+                import_status = ?,
+                send_status = ?,
+                last_health_check = CURRENT_TIMESTAMP,
+                last_error = ?,
+                flood_until = NULL,
+                updated_at = CURRENT_TIMESTAMP
+              WHERE id = ?
+            `).run(
+              health.category || 'active',
+              health.resolveStatus || health.category || 'active',
+              health.importStatus || 'unknown',
+              health.sendStatus || 'active',
+              health.reason || null,
+              account.id
+            );
             await reloadAccount(account.id);
             results.push({ id: account.id, phone: account.phone_number, status: health.category || 'active' });
           } else if (health.category === 'flood') {
@@ -807,7 +941,17 @@ router.post('/batch', requireAuth, async (req, res) => {
           } else if (health.category === 'restricted' || health.category === 'banned') {
             results.push(await archiveAbnormalAccount(account, health.category, health.reason));
           } else {
-            db.prepare(`UPDATE accounts SET health_status = 'unknown', last_health_check = CURRENT_TIMESTAMP, last_error = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`).run(health.reason || null, account.id);
+            db.prepare(`
+              UPDATE accounts SET
+                health_status = 'unknown',
+                resolve_status = COALESCE(NULLIF(resolve_status, ''), 'unknown'),
+                import_status = COALESCE(NULLIF(import_status, ''), 'unknown'),
+                send_status = COALESCE(NULLIF(send_status, ''), 'unknown'),
+                last_health_check = CURRENT_TIMESTAMP,
+                last_error = ?,
+                updated_at = CURRENT_TIMESTAMP
+              WHERE id = ?
+            `).run(health.reason || null, account.id);
             await reloadAccount(account.id);
             results.push({ id: account.id, phone: account.phone_number, status: 'error', reason: health.reason });
           }
@@ -836,8 +980,8 @@ router.put('/:id', requireAuth, async (req, res) => {
   if (!account_name) {
     return res.status(400).json({ error: '账号名称不能为空' });
   }
-  const validatedRole = ['resolver', 'sender', 'both'].includes(role) ? role : null;
   const nextStatus = status === '1' ? 1 : 0;
+  const roleChoice = accountRole.isValidRoleChoice(role) ? role : null;
 
   try {
     db.prepare(`
@@ -845,16 +989,17 @@ router.put('/:id', requireAuth, async (req, res) => {
         account_name = ?,
         status = ?,
         send_delay_ms = ?,
-        role = COALESCE(?, role),
         updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
     `).run(
       account_name.trim(),
       nextStatus,
       Math.max(0, parseInt(send_delay_ms) || 1500),
-      validatedRole,
       id
     );
+    if (roleChoice) {
+      accountRole.applyRoleChoice(id, roleChoice);
+    }
     if (current.status !== nextStatus && nextStatus) {
       await reloadAccount(id);
     } else if (current.status !== nextStatus) {

@@ -2,7 +2,7 @@ require('dotenv').config();
 const { TelegramClient, Api } = require('telegram');
 const { StringSession } = require('telegram/sessions');
 const db = require('./db');
-const { telethonToStringSession } = require('./account-manager');
+const { telethonToStringSession } = require('./telethon-session');
 
 const RECENT_WINDOW = 100;          // 滑动窗口大小
 const RESTRICT_THRESHOLD = 0.7;     // 失败率超过 70% 判定 restricted
@@ -132,7 +132,7 @@ async function checkBaseline(client, account) {
     if (user) {
       db.prepare('UPDATE accounts SET baseline_target = ?, baseline_last_ok = CURRENT_TIMESTAMP WHERE id = ?')
         .run(target, account.id);
-      return { ok: true, target, isFirstTime, user };
+      return { ok: true, target, isFirstTime, user, resolveOk: true, importOk: null, method: 'resolve' };
     }
   } catch (resolveErr) {
     const msg = String(resolveErr.errorMessage || resolveErr.message || resolveErr).toUpperCase();
@@ -162,15 +162,15 @@ async function checkBaseline(client, account) {
       } catch (_) {}
       db.prepare('UPDATE accounts SET baseline_target = ?, baseline_last_ok = CURRENT_TIMESTAMP WHERE id = ?')
         .run(target, account.id);
-      return { ok: true, target, isFirstTime, user };
+      return { ok: true, target, isFirstTime, user, resolveOk: false, importOk: true, method: 'import' };
     }
-    return { ok: false, ambiguous: true, target, isFirstTime, reason: 'ImportContacts 返回空 users' };
+    return { ok: false, ambiguous: true, target, isFirstTime, resolveOk: false, importOk: false, reason: 'ImportContacts 返回空 users' };
   } catch (err) {
     const cat = classifyAuthError(err);
     if (cat === 'flood') {
       return { ok: false, category: 'flood', floodSeconds: extractFloodSeconds(err), reason: 'ImportContacts 触发 FLOOD_WAIT' };
     }
-    return { ok: false, ambiguous: true, target, isFirstTime, reason: 'ImportContacts 失败：' + (err.message || err) };
+    return { ok: false, ambiguous: true, target, isFirstTime, resolveOk: false, importOk: false, reason: 'ImportContacts 失败：' + (err.message || err) };
   }
 }
 
@@ -237,15 +237,22 @@ async function _checkAccountHealthInner(account) {
     // 记录本次健康检测的解析结果（baseline 结论写入统计，让 % 显示出来）
     if (!baseline.skipped) {
       const stats = require('./account-stats');
-      stats.recordResolveResult(account.id, !!baseline.ok);
+      stats.recordResolveResult(account.id, !!baseline.resolveOk);
+      if (baseline.importOk !== null && baseline.importOk !== undefined) {
+        stats.recordImportResult(account.id, !!baseline.importOk);
+      }
     }
 
     // 发卡能力：用 UpdateStatus 验证账号写入权限（不发任何消息）
+    let sendStatus = 'unknown';
+    let sendReason = null;
     {
       const stats = require('./account-stats');
       const sendTest = await checkSendAbility(client);
       if (sendTest.tested) {
         stats.recordSendResult(account.id, !!sendTest.ok);
+        sendStatus = sendTest.ok ? 'active' : (sendTest.category || 'restricted');
+        sendReason = sendTest.ok ? null : (sendTest.reason || sendTest.category || '发卡能力检测失败');
         if (sendTest.category === 'flood') {
           return { ok: false, category: 'flood', floodSeconds: sendTest.floodSeconds, reason: 'UpdateStatus 触发 FLOOD_WAIT' };
         }
@@ -254,29 +261,40 @@ async function _checkAccountHealthInner(account) {
 
     // 第 3 层（被动观察）
     const rate = checkRecentSuccessRate(account);
+    const importStatus = baseline.importOk === true
+      ? 'active'
+      : baseline.importOk === false
+        ? 'restricted'
+        : (account.import_status || 'unknown');
 
     // 综合判定
     if (baseline.ok) {
       // 看历史 ResolvePhone 成功率有没有恶化
       if (rate.sufficient && rate.likelyRestricted) {
         return {
-          ok: false,
-          category: 'restricted',
-          reason: `基线 OK 但历史失败率 ${(rate.failRate * 100).toFixed(0)}% (${rate.sampleSize} 次)`,
+          ok: true,
+          category: 'active',
+          resolveStatus: 'restricted',
+          importStatus,
+          sendStatus,
+          reason: `解析历史失败率 ${(rate.failRate * 100).toFixed(0)}% (${rate.sampleSize} 次)，仅限制解析用途`,
           rate,
         };
       }
-      return { ok: true, category: 'active', baseline: baseline.target, rate };
+      return { ok: true, category: 'active', resolveStatus: 'active', importStatus, sendStatus, reason: sendReason, baseline: baseline.target, rate };
     }
 
     // 基线失败 + 模糊：不直接判 restricted，看历史
     if (baseline.ambiguous) {
       if (rate.sufficient && rate.likelyRestricted) {
-        // 历史也很差 → 大概率真的限制了
+        // 历史也很差 → 大概率是解析能力受限，但发卡能力不因此直接停用。
         return {
-          ok: false,
-          category: 'restricted',
-          reason: `基线失败 + 历史失败率 ${(rate.failRate * 100).toFixed(0)}%`,
+          ok: true,
+          category: 'active',
+          resolveStatus: 'restricted',
+          importStatus,
+          sendStatus,
+          reason: `解析基线失败 + 历史失败率 ${(rate.failRate * 100).toFixed(0)}%，仅限制解析用途`,
           rate,
         };
       }
@@ -285,19 +303,25 @@ async function _checkAccountHealthInner(account) {
         return {
           ok: true, // 不归档
           category: 'unknown',
+          resolveStatus: 'unknown',
+          importStatus,
+          sendStatus,
           reason: `首次基线失败：${baseline.reason}（可能是地区差异，待实战验证）`,
           rate,
         };
       }
       return {
-        ok: false,
-        category: 'restricted',
-        reason: `基线退化（之前可解析 ${baseline.target}，现在不行）`,
+        ok: true,
+        category: 'active',
+        resolveStatus: 'restricted',
+        importStatus,
+        sendStatus,
+        reason: `解析能力退化（之前可解析 ${baseline.target}，现在不行），仅限制解析用途`,
         rate,
       };
     }
 
-    return { ok: true, category: 'active', rate };
+    return { ok: true, category: 'active', resolveStatus: 'active', importStatus, sendStatus, reason: sendReason, rate };
   } finally {
     try { await client.disconnect(); } catch (_) {}
   }
@@ -405,22 +429,45 @@ function getSendStats(account) {
   };
 }
 
+function getImportStats(account) {
+  let recent = [];
+  try { recent = JSON.parse(account.import_recent_results || '[]'); } catch (_) {}
+  const recentSuccess = recent.filter(r => r === 1).length;
+  const totalSuccess = account.import_success_total || 0;
+  const totalFail = account.import_fail_total || 0;
+  const totalAttempts = totalSuccess + totalFail;
+  return {
+    totalSuccess,
+    totalFail,
+    totalAttempts,
+    overallRate: totalAttempts > 0 ? totalSuccess / totalAttempts : null,
+    recentSampleSize: recent.length,
+    recentSuccess,
+    recentRate: recent.length > 0 ? recentSuccess / recent.length : null,
+  };
+}
+
 // 推导两种能力状态：解析 / 发卡
-// 返回 { resolve: {state, label, rate, sampleSize}, send: {...} }
+// 返回 { resolve: {state, label, rate, sampleSize}, import: {...}, send: {...} }
 function deriveAbilities(account) {
   const hs = account.health_status || 'unknown';
+  const explicitResolveStatus = account.resolve_status || null;
+  const explicitImportStatus = account.import_status || null;
+  const explicitSendStatus = account.send_status || null;
   const hasChecked = !!account.last_health_check;
 
   // 全局死亡/限速 → 两种能力都受影响
   if (hs === 'banned') {
     return {
       resolve: { state: 'dead',  label: '死亡',   rate: null, sampleSize: 0 },
+      import:  { state: 'dead',  label: '死亡',   rate: null, sampleSize: 0 },
       send:    { state: 'dead',  label: '死亡',   rate: null, sampleSize: 0 },
     };
   }
   if (hs === 'flood') {
     return {
       resolve: { state: 'flood', label: '限速中', rate: null, sampleSize: 0 },
+      import:  { state: 'flood', label: '限速中', rate: null, sampleSize: 0 },
       send:    { state: 'flood', label: '限速中', rate: null, sampleSize: 0 },
     };
   }
@@ -428,7 +475,14 @@ function deriveAbilities(account) {
   // 解析能力推导
   const rs = getAccountStats(account);
   let resolveState, resolveLabel;
-  if (!hasChecked) {
+  if (explicitResolveStatus && !['unknown', 'active'].includes(explicitResolveStatus)) {
+    resolveState = explicitResolveStatus === 'banned' ? 'dead' : explicitResolveStatus;
+    resolveLabel = explicitResolveStatus === 'restricted' ? '受限'
+      : explicitResolveStatus === 'flood' ? '限速中'
+        : explicitResolveStatus === 'frozen' ? '冻结'
+          : explicitResolveStatus === 'dead' || explicitResolveStatus === 'banned' ? '死亡'
+            : explicitResolveStatus;
+  } else if (!hasChecked) {
     resolveState = 'untested'; resolveLabel = '未检测';
   } else if (hs === 'restricted') {
     resolveState = 'restricted'; resolveLabel = '受限';
@@ -445,10 +499,36 @@ function deriveAbilities(account) {
     }
   }
 
+  // 导入联系人能力推导
+  const is = getImportStats(account);
+  let importState, importLabel;
+  if (explicitImportStatus && !['unknown', 'active'].includes(explicitImportStatus)) {
+    importState = explicitImportStatus === 'banned' ? 'dead' : explicitImportStatus;
+    importLabel = explicitImportStatus === 'restricted' ? '受限'
+      : explicitImportStatus === 'flood' ? '限速中'
+        : explicitImportStatus === 'frozen' ? '冻结'
+          : explicitImportStatus === 'dead' || explicitImportStatus === 'banned' ? '死亡'
+            : explicitImportStatus;
+  } else if (is.totalAttempts >= 1) {
+    const rate = is.recentRate ?? is.overallRate;
+    if (rate >= 0.7)      { importState = 'active';     importLabel = '正常'; }
+    else if (rate >= 0.3) { importState = 'weak';       importLabel = '偏弱'; }
+    else                  { importState = 'restricted'; importLabel = '受限'; }
+  } else {
+    importState = 'pending'; importLabel = '待数据';
+  }
+
   // 发卡能力推导（健康检测每次都会写入 1 条结果，1 条即可得出结论）
   const ss = getSendStats(account);
   let sendState, sendLabel;
-  if (ss.totalAttempts >= 1) {
+  if (explicitSendStatus && !['unknown', 'active'].includes(explicitSendStatus)) {
+    sendState = explicitSendStatus === 'banned' ? 'dead' : explicitSendStatus;
+    sendLabel = explicitSendStatus === 'restricted' ? '受限'
+      : explicitSendStatus === 'flood' ? '限速中'
+        : explicitSendStatus === 'frozen' ? '冻结'
+          : explicitSendStatus === 'dead' || explicitSendStatus === 'banned' ? '死亡'
+            : explicitSendStatus;
+  } else if (ss.totalAttempts >= 1) {
     const rate = ss.recentRate ?? ss.overallRate;
     if (rate >= 0.7)      { sendState = 'active';     sendLabel = '正常'; }
     else if (rate >= 0.3) { sendState = 'weak';       sendLabel = '偏弱'; }
@@ -459,6 +539,7 @@ function deriveAbilities(account) {
 
   return {
     resolve: { state: resolveState, label: resolveLabel, rate: rs.recentRate ?? rs.overallRate, sampleSize: rs.recentSampleSize },
+    import:  { state: importState,  label: importLabel,  rate: is.recentRate ?? is.overallRate, sampleSize: is.recentSampleSize },
     send:    { state: sendState,    label: sendLabel,    rate: ss.recentRate ?? ss.overallRate, sampleSize: ss.recentSampleSize },
   };
 }
@@ -467,6 +548,7 @@ module.exports = {
   checkAccountHealth,
   recordResolveResult,
   getAccountStats,
+  getImportStats,
   getSendStats,
   deriveAbilities,
   pickBaselineTarget,

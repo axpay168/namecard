@@ -2,7 +2,14 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db');
 const { requireAuth } = require('../middleware/auth');
-const { reloadBotReceiver } = require('../bot-receiver');
+const workerClient = require('../worker-client');
+
+async function reloadBotReceiver() {
+  const result = await workerClient.reloadBots();
+  if (!result.ok) {
+    throw new Error(result.error || '协议号服务暂不可用');
+  }
+}
 
 // 查每个 bot 归属的群组：master_bot_pool = 老大，bot_pool = 发卡
 function getBotGroups(botId) {

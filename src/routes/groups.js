@@ -3,7 +3,20 @@ const express = require('express');
 const router = express.Router();
 const db = require('../db');
 const { requireAuth } = require('../middleware/auth');
-const { joinGroupForAllAccounts, leaveGroupForAccounts, telethonToStringSession } = require('../account-manager');
+const workerClient = require('../worker-client');
+const { telethonToStringSession } = require('../telethon-session');
+
+async function joinGroupForAllAccounts(target, accountIds, options = {}) {
+  const result = await workerClient.joinGroup(target, accountIds, options.concurrency);
+  if (!result.ok) throw new Error(result.error || '协议号服务暂不可用');
+  return result.data;
+}
+
+async function leaveGroupForAccounts(target, accountIds, options = {}) {
+  const result = await workerClient.leaveGroup(target, accountIds, options.concurrency);
+  if (!result.ok) throw new Error(result.error || '协议号服务暂不可用');
+  return result.data;
+}
 const { TelegramClient, Api } = require('telegram');
 const { StringSession } = require('telegram/sessions');
 
@@ -159,13 +172,11 @@ router.post('/:id/pool-join', requireAuth, async (req, res) => {
   // 后台执行
   (async () => {
     try {
-      const result = await joinGroupForAllAccounts(link, pool, {
-        concurrency,
-        onProgress: (r) => {
-          job.results.push(r);
-          job.done = job.results.length;
-        },
-      });
+      const result = await joinGroupForAllAccounts(link, pool, { concurrency });
+      if (result && Array.isArray(result.results)) {
+        job.results = result.results;
+        job.done = job.results.length;
+      }
       job.finished = true;
       job.finishedAt = Date.now();
 

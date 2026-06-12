@@ -1,0 +1,310 @@
+<%- include('partials/head', { title: '系统设置' }) %>
+<body>
+<div class="app">
+  <%- include('partials/sidebar', { active: 'settings', admin }) %>
+  <div class="main">
+    <div class="topbar">
+      <h2>系统设置</h2>
+      <span class="topbar-right">协议号配额 / 冷却 / 解析策略</span>
+    </div>
+    <div class="page-body">
+
+      <!-- 当前 resolver 池状态（不实测） -->
+      <div class="card" style="margin-bottom:18px">
+        <div class="card-header"><h3>📊 当前 resolver 池状态（基于历史 + 冷却 + 配额，零消耗估算）</h3></div>
+        <div class="card-body">
+          <div class="stats-grid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:8px">
+            <div class="stat-card"><div class="val"><%= ready.total %></div><div class="lbl">候选总数</div></div>
+            <div class="stat-card"><div class="val" style="color:#15803d"><%= ready.healthy %></div><div class="lbl">健康池</div></div>
+            <div class="stat-card"><div class="val" style="color:#0369a1"><%= ready.observing %></div><div class="lbl">观察池</div></div>
+            <div class="stat-card"><div class="val" style="color:#475569"><%= ready.unknown %></div><div class="lbl">未知</div></div>
+            <div class="stat-card"><div class="val" style="color:#b45309"><%= ready.isolated %></div><div class="lbl">隔离</div></div>
+            <div class="stat-card"><div class="val" style="color:#b91c1c"><%= ready.cooldown %></div><div class="lbl">冷却中</div></div>
+            <div class="stat-card"><div class="val" style="color:#1d4ed8"><%= ready.usable %></div><div class="lbl">立即可用</div></div>
+          </div>
+          <p style="color:#64748b;font-size:13px;margin-top:6px">
+            当前策略：<strong><%= ready.strategy %></strong>（主能力：<%= ready.primary %>）。<br>
+            分桶是基于「最近 N 次成功率」的零消耗判定（仅影响选号排序）。冷却来自每日配额「满N休息」或 Import 软限制等；到期自动恢复。
+          </p>
+        </div>
+      </div>
+
+      <!-- 真实全量检测 -->
+      <div class="card" style="margin-bottom:18px">
+        <div class="card-header"><h3>🔬 真实全量检测（对每个协议号实际调 Telegram API 各 2 次）</h3></div>
+        <div class="card-body">
+          <p style="color:#475569;font-size:13px;line-height:1.7;margin-bottom:12px">
+            每个协议号会执行 1 次 <code>ResolvePhone</code> + 1 次 <code>ImportContacts</code>（金标号来自缓存中已确认能解的号）。
+            检测结果会写入 <code>account_audit_runs</code> 表，并按结果更新 <code>resolve_status</code> / <code>import_status</code>，
+            可一并触发自动角色调整。
+          </p>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">
+            <label style="font-size:13px">并行度
+              <input id="audit-conc" type="number" value="5" min="1" max="12" style="width:60px;padding:4px;border:1px solid #cbd5e1;border-radius:4px">
+            </label>
+            <label style="font-size:13px;display:inline-flex;align-items:center;gap:6px">
+              <input id="audit-apply-role" type="checkbox" checked> 检测后自动按成功率调整角色
+            </label>
+            <button class="btn btn-primary" id="audit-start">▶️ 开始检测</button>
+            <button class="btn btn-secondary" id="audit-refresh">🔄 刷新状态</button>
+            <span id="audit-status-text" style="margin-left:6px;color:#64748b;font-size:13px"></span>
+          </div>
+          <pre id="audit-log" style="background:#0f172a;color:#e2e8f0;padding:10px;border-radius:6px;font-size:12px;max-height:340px;overflow:auto;display:none;white-space:pre-wrap;word-break:break-all"></pre>
+        </div>
+      </div>
+
+      <!-- 自动角色阈值（一键应用） -->
+      <div class="card" style="margin-bottom:18px">
+        <div class="card-header"><h3>🎚 自动角色阈值（基于历史成功率分配）</h3></div>
+        <div class="card-body">
+          <p style="color:#475569;font-size:13px;line-height:1.7;margin-bottom:10px">
+            规则：解析 &amp; 发卡均 ≥ <strong>auto_role_both_threshold</strong> → 通用；
+            某能力 &lt; <strong>auto_role_swap_threshold</strong> → 转为另一能力角色；
+            两者均 &lt; <strong>auto_role_disable_threshold</strong> → 自动禁用。
+            <br>仅对 <code>role_auto='auto'</code> 的帐号生效；管理员锁定（manual）的不变动。
+          </p>
+          <button class="btn btn-primary" id="auto-role-apply">⚡ 立即按当前阈值跑一遍</button>
+          <button class="btn btn-secondary" id="auto-role-apply-force" style="margin-left:6px">⚡ 强制（含 manual 锁定）</button>
+          <pre id="auto-role-log" style="background:#f8fafc;color:#334155;padding:10px;border-radius:6px;font-size:12px;max-height:280px;overflow:auto;display:none;white-space:pre-wrap"></pre>
+        </div>
+      </div>
+
+      <!-- 设置项分组 -->
+      <form id="settings-form">
+        <% groups.forEach(function(g) { %>
+          <div class="card" style="margin-bottom:18px">
+            <div class="card-header"><h3><%= g.title %></h3></div>
+            <div class="card-body" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px">
+              <% g.keys.forEach(function(meta) {
+                   const row = settingsMap.get(meta.key) || {};
+                   const value = row.value || '';
+                   const desc = row.description || ''; %>
+                <div>
+                  <label style="display:block;font-size:13px;color:#334155;margin-bottom:6px">
+                    <code style="font-size:12px;color:#0f172a;background:#f1f5f9;padding:1px 6px;border-radius:4px"><%= meta.key %></code>
+                  </label>
+                  <% if (meta.type === 'enum') { %>
+                    <select name="<%= meta.key %>" style="width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:6px">
+                      <% meta.options.forEach(function(opt){ %>
+                        <option value="<%= opt %>" <%= value===opt?'selected':'' %>><%= opt %></option>
+                      <% }) %>
+                    </select>
+                  <% } else if (meta.type === 'bool') { %>
+                    <label style="display:flex;align-items:center;gap:8px;font-size:13px;color:#475569">
+                      <input type="checkbox" name="<%= meta.key %>" <%= value==='1'?'checked':'' %>>
+                      启用
+                    </label>
+                  <% } else if (meta.type === 'float') { %>
+                    <input type="number" name="<%= meta.key %>" value="<%= value %>"
+                           step="<%= meta.step || 0.01 %>" min="<%= meta.min %>" max="<%= meta.max %>"
+                           style="width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:6px">
+                  <% } else { %>
+                    <input type="number" name="<%= meta.key %>" value="<%= value %>"
+                           min="<%= meta.min %>" max="<%= meta.max %>"
+                           style="width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:6px">
+                  <% } %>
+                  <p style="font-size:12px;color:#94a3b8;margin-top:4px;line-height:1.4"><%= desc %></p>
+                </div>
+              <% }) %>
+            </div>
+          </div>
+        <% }) %>
+
+        <div style="margin-bottom:24px">
+          <button type="submit" class="btn btn-primary">💾 保存所有设置</button>
+          <span id="save-status" style="margin-left:12px;color:#64748b;font-size:13px"></span>
+        </div>
+      </form>
+
+      <!-- 冷却中的账号 -->
+      <div class="card" style="margin-bottom:18px">
+        <div class="card-header" style="display:flex;justify-content:space-between;align-items:center">
+          <h3>🥶 当前冷却中的协议号（<%= cooldownRows.length %>）</h3>
+          <div style="display:flex;gap:6px">
+            <button class="btn btn-secondary" data-clear-ability="resolve">解除全部 resolve 冷却</button>
+            <button class="btn btn-secondary" data-clear-ability="import">解除全部 import 冷却</button>
+          </div>
+        </div>
+        <div class="card-body" style="max-height:360px;overflow-y:auto">
+          <% if (!cooldownRows.length) { %>
+            <p style="color:#94a3b8;font-size:13px">没有正在冷却的账号。</p>
+          <% } else { %>
+            <table style="width:100%;font-size:13px;border-collapse:collapse">
+              <thead>
+                <tr style="background:#f8fafc;text-align:left">
+                  <th style="padding:6px 8px">账号</th>
+                  <th style="padding:6px 8px">能力</th>
+                  <th style="padding:6px 8px">冷却到</th>
+                  <th style="padding:6px 8px">原因</th>
+                  <th style="padding:6px 8px">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                <% cooldownRows.forEach(function(r){ %>
+                  <tr style="border-bottom:1px solid #f1f5f9">
+                    <td style="padding:6px 8px">#<%= r.account_id %> <%= r.phone_number||'' %></td>
+                    <td style="padding:6px 8px"><span class="badge badge-info"><%= r.ability %></span></td>
+                    <td style="padding:6px 8px"><%= r.cooldown_until %></td>
+                    <td style="padding:6px 8px;color:#475569;max-width:360px;word-break:break-all"><%= r.reason||'' %></td>
+                    <td style="padding:6px 8px">
+                      <button class="btn btn-link" data-clear-one data-id="<%= r.account_id %>" data-ability="<%= r.ability %>">解除</button>
+                    </td>
+                  </tr>
+                <% }) %>
+              </tbody>
+            </table>
+          <% } %>
+        </div>
+      </div>
+
+      <!-- 当前小时 Top 用量 -->
+      <div class="card" style="margin-bottom:18px">
+        <div class="card-header"><h3>⏱ 当前小时 Top 用量（监控配额触发情况）</h3></div>
+        <div class="card-body" style="max-height:300px;overflow-y:auto">
+          <% if (!heavyHourly.length) { %>
+            <p style="color:#94a3b8;font-size:13px">本小时尚无消耗。</p>
+          <% } else { %>
+            <table style="width:100%;font-size:13px;border-collapse:collapse">
+              <thead>
+                <tr style="background:#f8fafc;text-align:left">
+                  <th style="padding:6px 8px">账号</th>
+                  <th style="padding:6px 8px">能力</th>
+                  <th style="padding:6px 8px">本小时已用</th>
+                </tr>
+              </thead>
+              <tbody>
+                <% heavyHourly.forEach(function(r){ %>
+                  <tr style="border-bottom:1px solid #f1f5f9">
+                    <td style="padding:6px 8px">#<%= r.account_id %> <%= r.phone_number||'' %></td>
+                    <td style="padding:6px 8px"><%= r.ability %></td>
+                    <td style="padding:6px 8px"><strong><%= r.used %></strong></td>
+                  </tr>
+                <% }) %>
+              </tbody>
+            </table>
+          <% } %>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+document.getElementById('settings-form').addEventListener('submit', async function(e) {
+  e.preventDefault();
+  const status = document.getElementById('save-status');
+  status.textContent = '保存中...';
+  const fd = new FormData(this);
+  const obj = {};
+  fd.forEach((v, k) => { obj[k] = v; });
+  try {
+    const res = await fetch('/admin/settings/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(obj),
+    });
+    const data = await res.json();
+    if (data.ok) {
+      status.textContent = '✅ 已保存 ' + data.changed + ' 项，30s 内全局生效';
+      status.style.color = '#15803d';
+      setTimeout(() => location.reload(), 800);
+    } else {
+      status.textContent = '❌ 保存失败：' + (data.error || '未知');
+      status.style.color = '#b91c1c';
+    }
+  } catch (err) {
+    status.textContent = '❌ 请求失败：' + err.message;
+    status.style.color = '#b91c1c';
+  }
+});
+
+document.querySelectorAll('[data-clear-one]').forEach(btn => {
+  btn.addEventListener('click', async function() {
+    const id = this.dataset.id;
+    const ability = this.dataset.ability;
+    if (!confirm(`确定解除 #${id} 的 ${ability} 冷却？`)) return;
+    const res = await fetch('/admin/settings/cooldown/clear', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ account_id: Number(id), ability }),
+    });
+    const data = await res.json();
+    if (data.ok) location.reload();
+    else alert('失败：' + (data.error || '未知'));
+  });
+});
+
+// ===== 真实全量检测 =====
+let auditPoll = null;
+async function refreshAuditStatus() {
+  const res = await fetch('/admin/settings/audit/status');
+  const data = await res.json();
+  const log = document.getElementById('audit-log');
+  const txt = document.getElementById('audit-status-text');
+  if (!data.running && data.startedAt == null) {
+    txt.textContent = '尚未运行';
+    log.style.display = 'none';
+    return;
+  }
+  log.style.display = 'block';
+  log.textContent = data.logTail || '';
+  log.scrollTop = log.scrollHeight;
+  if (data.running) {
+    txt.innerHTML = `<span style="color:#0369a1">● 运行中 PID=${data.pid}</span> 起 ${data.startedAt}`;
+  } else {
+    txt.innerHTML = `<span style="color:${data.exitCode===0?'#15803d':'#b91c1c'}">● 已结束 (exit=${data.exitCode})</span> ${data.startedAt} → ${data.finishedAt}`;
+    if (auditPoll) { clearInterval(auditPoll); auditPoll = null; }
+  }
+}
+document.getElementById('audit-start').addEventListener('click', async function() {
+  if (!confirm('开始全量真实检测？\n每个协议号会真实调用 Telegram API 共 2 次（消耗少量配额）。')) return;
+  const concurrency = parseInt(document.getElementById('audit-conc').value, 10) || 5;
+  const apply_role = document.getElementById('audit-apply-role').checked;
+  try {
+    const res = await fetch('/admin/settings/audit/start', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ concurrency, apply_role }),
+    });
+    const data = await res.json();
+    if (!data.ok) { alert('启动失败：' + (data.error || JSON.stringify(data))); return; }
+    refreshAuditStatus();
+    if (auditPoll) clearInterval(auditPoll);
+    auditPoll = setInterval(refreshAuditStatus, 3000);
+  } catch (e) { alert('错误：' + e.message); }
+});
+document.getElementById('audit-refresh').addEventListener('click', refreshAuditStatus);
+refreshAuditStatus();
+
+// ===== 自动角色一键 =====
+async function applyAutoRole(force) {
+  if (!confirm(force ? '强制按当前阈值调整所有帐号角色（含 manual 锁定）？' : '按当前阈值调整 role_auto=auto 的帐号角色？')) return;
+  const box = document.getElementById('auto-role-log');
+  box.style.display = 'block';
+  box.textContent = '处理中...';
+  const res = await fetch('/admin/settings/auto-role/apply', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ force }),
+  });
+  const data = await res.json();
+  box.textContent = JSON.stringify(data, null, 2);
+}
+document.getElementById('auto-role-apply').addEventListener('click', () => applyAutoRole(false));
+document.getElementById('auto-role-apply-force').addEventListener('click', () => applyAutoRole(true));
+
+document.querySelectorAll('[data-clear-ability]').forEach(btn => {
+  btn.addEventListener('click', async function() {
+    const ability = this.dataset.clearAbility;
+    if (!confirm(`确定解除所有 ${ability} 冷却？`)) return;
+    const res = await fetch('/admin/settings/cooldown/clear-all', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ability }),
+    });
+    const data = await res.json();
+    if (data.ok) { alert(`已解除 ${data.removed} 个`); location.reload(); }
+    else alert('失败：' + (data.error || '未知'));
+  });
+});
+</script>
+</body>
+</html>

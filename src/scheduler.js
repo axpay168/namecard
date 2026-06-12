@@ -65,12 +65,16 @@ function scheduleFloodRecovery() {
     try {
       const expired = db.prepare(`
         SELECT id, phone_number FROM accounts
-        WHERE health_status = 'flood' AND flood_until IS NOT NULL AND flood_until < datetime('now')
+        WHERE (health_status = 'flood' OR resolve_status = 'flood' OR import_status = 'flood' OR send_status = 'flood')
+          AND flood_until IS NOT NULL AND flood_until < datetime('now')
       `).all();
       for (const acc of expired) {
         db.prepare(`
           UPDATE accounts SET
             health_status = 'unknown',
+            resolve_status = CASE WHEN resolve_status = 'flood' THEN 'unknown' ELSE resolve_status END,
+            import_status = CASE WHEN import_status = 'flood' THEN 'unknown' ELSE import_status END,
+            send_status = CASE WHEN send_status = 'flood' THEN 'unknown' ELSE send_status END,
             flood_until = NULL,
             updated_at = CURRENT_TIMESTAMP
           WHERE id = ?

@@ -30,9 +30,12 @@ const permissionRoutes = require('./routes/permissions');
 const taskRoutes       = require('./routes/tasks');
 const groupRoutes      = require('./routes/groups');
 const botRoutes        = require('./routes/bots');
+const settingsRoutes   = require('./routes/settings');
 const { requireAuth }  = require('./middleware/auth');
 const db               = require('./db');
 const phoneResolver    = require('./phone-resolver');
+const { getAbilityBreakdown } = require('./account-overview-stats');
+const runtimeMetrics = require('./runtime-metrics');
 
 app.get('/', (req, res) => res.redirect('/admin/login'));
 app.get('/admin', (req, res) => res.redirect('/admin/dashboard'));
@@ -49,8 +52,19 @@ app.get('/admin/dashboard', requireAuth, (req, res) => {
     groupCount:         db.prepare('SELECT COUNT(*) as c FROM `groups` WHERE enabled = 1').get().c,
     taskCount:          db.prepare('SELECT COUNT(*) as c FROM send_tasks').get().c,
     cacheSummary:       phoneResolver.getCacheSummary(),
+    resolverReadiness:  phoneResolver.getResolverReadiness(),
+    abilityBreakdown:   getAbilityBreakdown(),
   };
   res.render('dashboard', { stats, admin: req.session.adminUsername });
+});
+
+app.get('/admin/health/runtime', requireAuth, (req, res) => {
+  try {
+    res.json({ success: true, data: runtimeMetrics.getRuntimeSnapshot() });
+  } catch (err) {
+    console.error('[Health] runtime snapshot error:', err.message);
+    res.status(500).json({ success: false, error: 'Runtime Health 暫時不可用' });
+  }
 });
 
 app.use('/admin', adminRoutes);
@@ -60,6 +74,7 @@ app.use('/admin/groups', groupRoutes);
 app.use('/admin/tasks', taskRoutes);
 app.use('/admin/users', userRoutes);
 app.use('/admin/permissions', permissionRoutes);
+app.use('/admin/settings', settingsRoutes);
 
 app.use((req, res) => res.status(404).send('页面不存在'));
 
